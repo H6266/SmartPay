@@ -4,7 +4,9 @@ import { Check, Clipboard, KeyRound, Plus, RotateCw, Shield, X } from "lucide-re
 import { useState } from "react";
 import { useForm } from "react-hook-form";
 import { z } from "zod";
-import { portalApi, type ApiScope, type IssuedApiKey } from "../../api";
+import { ApiError, portalApi, type ApiScope, type IssuedApiKey } from "../../api";
+import { StepUpModal } from "../../components/security/StepUpModal";
+import { securityPortalApi } from "../../security-api";
 import { usePortalSession } from "../../session-context";
 import { PageHeader } from "../../components/ui/PageHeader";
 import { StatusBadge } from "../../components/ui/StatusBadge";
@@ -58,7 +60,12 @@ const scopeLabels: Record<ApiScope, string> = {
   "team:read": "Read team and invitations",
   "team:write": "Manage team and approval policies",
   "approvals:read": "Read approval requests",
-  "approvals:write": "Approve or reject requests"
+  "approvals:write": "Approve or reject requests",
+  "identity:read": "Read identity verification",
+  "identity:write": "Submit identity documents",
+  "identity:review": "Review identity submissions",
+  "trace:read": "Read traceability & audit chain",
+  "security:write": "Manage security & IP policies"
 };
 
 function formatDate(value: string | null): string {
@@ -76,36 +83,78 @@ export default function ApiKeysPage() {
   const [issuedKey, setIssuedKey] = useState<IssuedApiKey | null>(null);
   const [clipboardMessage, setClipboardMessage] = useState("");
   const [formOpen, setFormOpen] = useState(false);
+  const [confirmAction, setConfirmAction] = useState<{ kind: "rotate" | "revoke"; id: string; name: string } | null>(null);
+  const [pendingStepUp, setPendingStepUp] = useState<{
+    actionType: "api_key_create" | "api_key_rotate";
+    actionLabel: string;
+    targetId?: string | null;
+    values?: ApiKeyFormValues;
+  } | null>(null);
   const keysQuery = useQuery({ queryKey: ["api-keys"], queryFn: portalApi.getApiKeys });
   const auditQuery = useQuery({ queryKey: ["api-key-audit"], queryFn: portalApi.getApiKeyAudit });
+  const securityOverviewQuery = useQuery({
+    queryKey: ["security-overview"],
+    queryFn: securityPortalApi.getOverview,
+    retry: false,
+  });
+  const mfaEnabled = securityOverviewQuery.data?.mfaEnabled ?? true;
   const createMutation = useMutation({
-    mutationFn: (values: ApiKeyFormValues) =>
-      portalApi.createApiKey({ name: values.name.trim(), scopes: values.scopes }, session.csrfToken),
+    mutationFn: ({ values, stepUpToken }: { values: ApiKeyFormValues; stepUpToken?: string }) =>
+      portalApi.createApiKey(
+        { name: values.name.trim(), scopes: values.scopes },
+        session.csrfToken,
+        stepUpToken
+      ),
     onSuccess: async (key) => {
       setIssuedKey(key);
       setClipboardMessage("");
       setFormOpen(false);
+      setPendingStepUp(null);
       reset();
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ["api-keys"] }),
         queryClient.invalidateQueries({ queryKey: ["api-key-audit"] })
       ]);
+    },
+    onError: (err, variables) => {
+      if (err instanceof ApiError && err.code === "step_up_required") {
+        setPendingStepUp({
+          actionType: "api_key_create",
+          actionLabel: `Create API key "${variables.values.name.trim()}"`,
+          values: variables.values,
+        });
+      }
     }
   });
   const rotateMutation = useMutation({
-    mutationFn: (id: string) => portalApi.rotateApiKey(id, session.csrfToken),
+    mutationFn: ({ id, stepUpToken }: { id: string; stepUpToken?: string }) =>
+      portalApi.rotateApiKey(id, session.csrfToken, stepUpToken),
     onSuccess: async (key) => {
       setIssuedKey(key);
       setClipboardMessage("");
+      setConfirmAction(null);
+      setPendingStepUp(null);
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ["api-keys"] }),
         queryClient.invalidateQueries({ queryKey: ["api-key-audit"] })
       ]);
+    },
+    onError: (err, variables) => {
+      if (err instanceof ApiError && err.code === "step_up_required") {
+        const keyRow = keysQuery.data?.find((k) => k.id === variables.id);
+        setConfirmAction(null);
+        setPendingStepUp({
+          actionType: "api_key_rotate",
+          actionLabel: `Rotate API key "${keyRow?.name ?? variables.id}"`,
+          targetId: variables.id,
+        });
+      }
     }
   });
   const revokeMutation = useMutation({
     mutationFn: (id: string) => portalApi.revokeApiKey(id, session.csrfToken),
     onSuccess: async () => {
+      setConfirmAction(null);
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ["api-keys"] }),
         queryClient.invalidateQueries({ queryKey: ["api-key-audit"] })
@@ -155,14 +204,14 @@ export default function ApiKeysPage() {
         <div><strong>Keep secret keys on your server</strong><p>SmartPay never stores or displays a key secret again after creation or rotation. Do not put keys in browser code or public repositories.</p></div>
       </div>
 
-      {(createMutation.isError || rotateMutation.isError || revokeMutation.isError) && (
+      {(createMutation.isError || rotateMutation.isError || revokeMutation.isError) && !pendingStepUp && (
         <div className="notice notice-error" role="alert">
           {(createMutation.error ?? rotateMutation.error ?? revokeMutation.error)?.message ?? "The API key operation failed."}
         </div>
       )}
 
       {formOpen && canWrite && (
-        <form className="form-panel" onSubmit={handleSubmit((values) => createMutation.mutate(values))}>
+        <form className="form-panel" onSubmit={handleSubmit((values) => createMutation.mutate({ values }))}>
           <div className="form-panel-heading"><div><h2>Create a key</h2><p>Choose only the permissions this integration needs.</p></div><button type="button" className="icon-button" aria-label="Close create form" onClick={() => setFormOpen(false)}><X size={17} /></button></div>
           <label className="field-label" htmlFor="api-key-name">Key name</label>
           <input id="api-key-name" className="text-input" placeholder="e.g. Production checkout service" maxLength={100} {...register("name")} />
@@ -203,14 +252,53 @@ export default function ApiKeysPage() {
                     <td><StatusBadge status={key.status} /></td>
                     <td>{formatDate(key.last_used_at)}</td>
                     <td className="row-actions">
-                      {canWrite && key.status === "active" && <>
-                        <button className="text-action" disabled={rotateMutation.isPending} onClick={() => {
-                          if (window.confirm(`Rotate “${key.name}”? The current secret will stop working immediately.`)) rotateMutation.mutate(key.id);
-                        }}><RotateCw size={14} /> Rotate</button>
-                        <button className="text-action text-danger" disabled={revokeMutation.isPending} onClick={() => {
-                          if (window.confirm(`Revoke “${key.name}”? This cannot be undone.`)) revokeMutation.mutate(key.id);
-                        }}>Revoke</button>
-                      </>}
+                      {canWrite && key.status === "active" && (
+                        confirmAction?.id === key.id ? (
+                          <div className="flex items-center gap-2">
+                            <span className="text-xs text-slate-600 dark:text-slate-300">
+                              {confirmAction.kind === "rotate" ? "Rotate secret now?" : "Revoke permanently?"}
+                            </span>
+                            <button
+                              type="button"
+                              className={confirmAction.kind === "rotate" ? "text-action" : "text-action text-danger"}
+                              disabled={rotateMutation.isPending || revokeMutation.isPending}
+                              onClick={() => {
+                                if (confirmAction.kind === "rotate") {
+                                  rotateMutation.mutate({ id: key.id });
+                                } else {
+                                  revokeMutation.mutate(key.id);
+                                }
+                              }}
+                            >
+                              Confirm
+                            </button>
+                            <button
+                              type="button"
+                              className="text-action"
+                              onClick={() => setConfirmAction(null)}
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                        ) : (
+                          <>
+                            <button
+                              className="text-action"
+                              disabled={rotateMutation.isPending}
+                              onClick={() => setConfirmAction({ kind: "rotate", id: key.id, name: key.name })}
+                            >
+                              <RotateCw size={14} /> Rotate
+                            </button>
+                            <button
+                              className="text-action text-danger"
+                              disabled={revokeMutation.isPending}
+                              onClick={() => setConfirmAction({ kind: "revoke", id: key.id, name: key.name })}
+                            >
+                              Revoke
+                            </button>
+                          </>
+                        )
+                      )}
                     </td>
                   </tr>
                 ))}
@@ -258,6 +346,24 @@ export default function ApiKeysPage() {
           </section>
         </div>
       )}
+      <StepUpModal
+        open={Boolean(pendingStepUp)}
+        actionType={pendingStepUp?.actionType ?? "api_key_create"}
+        actionLabel={pendingStepUp?.actionLabel ?? "Verify identity"}
+        targetId={pendingStepUp?.targetId}
+        mfaEnabled={mfaEnabled}
+        onClose={() => setPendingStepUp(null)}
+        onVerified={(proofToken) => {
+          const action = pendingStepUp;
+          setPendingStepUp(null);
+          if (!action) return;
+          if (action.actionType === "api_key_create" && action.values) {
+            createMutation.mutate({ values: action.values, stepUpToken: proofToken });
+          } else if (action.actionType === "api_key_rotate" && action.targetId) {
+            rotateMutation.mutate({ id: action.targetId, stepUpToken: proofToken });
+          }
+        }}
+      />
     </div>
   );
 }

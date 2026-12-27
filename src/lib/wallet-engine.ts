@@ -629,7 +629,14 @@ export async function payoutFromWalletAtomically(params: {
         actionType: "transfer",
         currency: source.currency,
         amountMinor: params.amountMinor,
-        payloadJson: JSON.stringify(params),
+        payloadJson: JSON.stringify({
+          ...params,
+          kind: "wallet_payout",
+          transferId,
+          feeMinor,
+          subProviderId: subDef?.id ?? params.subProvider,
+          subProviderLabel: subDef?.label ?? params.subProvider,
+        }),
         requestedByUid: params.actorUid,
         requestedByEmail: params.actorEmail,
         requiredApprovers: policy!.requiredApprovers,
@@ -1002,6 +1009,242 @@ export async function createWalletHoldAtomically(params: {
     });
 
     return { hold, wallet: serializeWallet(updated) };
+  });
+}
+
+export async function executeApprovedWalletPayoutInTx(
+  tx: DbTx,
+  params: {
+    merchantId: string;
+    approvalRequestId: string;
+    payload: Record<string, unknown>;
+    approverUid: string;
+    approverEmail: string;
+  }
+) {
+  const [transfer] = await tx
+    .select()
+    .from(walletTransfers)
+    .where(
+      and(
+        eq(walletTransfers.merchantId, params.merchantId),
+        eq(walletTransfers.approvalRequestId, params.approvalRequestId)
+      )
+    )
+    .for("update");
+
+  if (!transfer) {
+    throw new EraHttpError(
+      404,
+      "transfer_not_found",
+      "Linked wallet payout record was not found for this approval request."
+    );
+  }
+  if (transfer.status !== "pending_approval") {
+    throw new EraHttpError(
+      409,
+      "invalid_state",
+      `Wallet payout is already ${transfer.status}.`
+    );
+  }
+
+  if (transfer.scheduleKind !== "instant") {
+    const [scheduled] = await tx
+      .update(walletTransfers)
+      .set({
+        status: "scheduled",
+        scheduledFor: transfer.scheduledFor ?? new Date(Date.now() + 86400000),
+      })
+      .where(eq(walletTransfers.id, transfer.id))
+      .returning();
+
+    await tx.insert(apiAuditEvents).values({
+      id: crypto.randomUUID(),
+      merchantId: params.merchantId,
+      actorUid: params.approverUid,
+      actorEmail: params.approverEmail,
+      action: "wallet_payout.approved_scheduled",
+      resourceType: "wallet_transfer",
+      resourceId: transfer.id,
+      summary: `Approved scheduled wallet payout ${transfer.id} (${transfer.amountMinor} ${transfer.currency}).`,
+    });
+
+    return scheduled;
+  }
+
+  const locked = await lockWalletsInOrder(tx, [transfer.sourceWalletId]);
+  const source = locked.get(transfer.sourceWalletId);
+  if (!source || source.merchantId !== params.merchantId) {
+    throw new EraHttpError(404, "source_not_found", "Source wallet not found.");
+  }
+  if (source.status !== "active") {
+    throw new EraHttpError(409, "wallet_not_active", `Source wallet is ${source.status}.`);
+  }
+
+  const totalDebit = Number(transfer.amountMinor) + Number(transfer.feeMinor);
+  if (Number(source.availableMinor) < totalDebit) {
+    throw new EraHttpError(
+      400,
+      "insufficient_balance",
+      `Insufficient ${source.currency} balance (need ${totalDebit} minor units including fee).`
+    );
+  }
+
+  const [updatedSource] = await tx
+    .update(wallets)
+    .set({
+      availableMinor: sql`${wallets.availableMinor} - ${totalDebit}`,
+      updatedAt: new Date(),
+    })
+    .where(and(eq(wallets.id, source.id), sql`${wallets.availableMinor} >= ${totalDebit}`))
+    .returning();
+
+  if (!updatedSource) {
+    throw new EraHttpError(400, "insufficient_balance", "Insufficient available balance.");
+  }
+
+  const journalId = `jrn_pay_${crypto.randomUUID().replace(/-/g, "").slice(0, 12)}`;
+  const [completed] = await tx
+    .update(walletTransfers)
+    .set({
+      status: "completed",
+      journalId,
+      executedAt: new Date(),
+    })
+    .where(eq(walletTransfers.id, transfer.id))
+    .returning();
+
+  const subProviderLabel =
+    typeof params.payload.subProviderLabel === "string" && params.payload.subProviderLabel
+      ? params.payload.subProviderLabel
+      : transfer.destinationSubProvider ?? transfer.destinationRail;
+
+  await tx.insert(walletLedgerEntries).values({
+    id: crypto.randomUUID(),
+    walletId: source.id,
+    merchantId: params.merchantId,
+    journalId,
+    entryType: "transfer_out",
+    direction: "debit",
+    amountMinor: totalDebit,
+    balanceAfterMinor: Number(updatedSource.availableMinor),
+    currency: source.currency,
+    counterparty: `${transfer.destinationLabel} · ${subProviderLabel}`,
+    rail: transfer.destinationRail,
+    subProvider: transfer.destinationSubProvider,
+    description: transfer.memo || `Approved payout to ${transfer.destinationLabel}`,
+    reference: `wtr:${transfer.id}:payout`,
+    actorUid: params.approverUid,
+    actorEmail: params.approverEmail,
+  });
+
+  await tx.insert(apiAuditEvents).values({
+    id: crypto.randomUUID(),
+    merchantId: params.merchantId,
+    actorUid: params.approverUid,
+    actorEmail: params.approverEmail,
+    action: "wallet_payout.approved",
+    resourceType: "wallet_transfer",
+    resourceId: transfer.id,
+    summary: `Approved and debited wallet payout ${transfer.id} (${totalDebit} ${source.currency} total).`,
+  });
+
+  return completed;
+}
+
+export async function rejectApprovedWalletPayoutInTx(
+  tx: DbTx,
+  params: {
+    merchantId: string;
+    approvalRequestId: string;
+  }
+) {
+  await tx
+    .update(walletTransfers)
+    .set({ status: "cancelled" })
+    .where(
+      and(
+        eq(walletTransfers.merchantId, params.merchantId),
+        eq(walletTransfers.approvalRequestId, params.approvalRequestId),
+        eq(walletTransfers.status, "pending_approval")
+      )
+    );
+}
+
+export async function releaseWalletHoldAtomically(params: {
+  merchantId: string;
+  holdId: string;
+  actorUid: string;
+  actorEmail: string;
+}) {
+  return db.transaction(async (tx) => {
+    const [hold] = await tx
+      .select()
+      .from(walletHolds)
+      .where(
+        and(eq(walletHolds.id, params.holdId), eq(walletHolds.merchantId, params.merchantId))
+      )
+      .for("update");
+
+    if (!hold) {
+      throw new EraHttpError(404, "hold_not_found", "Wallet hold not found.");
+    }
+    if (hold.status !== "active") {
+      throw new EraHttpError(409, "invalid_state", `Wallet hold is already ${hold.status}.`);
+    }
+
+    const locked = await lockWalletsInOrder(tx, [hold.walletId]);
+    const wallet = locked.get(hold.walletId);
+    if (!wallet || wallet.merchantId !== params.merchantId) {
+      throw new EraHttpError(404, "wallet_not_found", "Wallet not found.");
+    }
+
+    const [updatedWallet] = await tx
+      .update(wallets)
+      .set({
+        availableMinor: sql`${wallets.availableMinor} + ${hold.amountMinor}`,
+        reservedMinor: sql`GREATEST(0, ${wallets.reservedMinor} - ${hold.amountMinor})`,
+        updatedAt: new Date(),
+      })
+      .where(eq(wallets.id, wallet.id))
+      .returning();
+
+    const [releasedHold] = await tx
+      .update(walletHolds)
+      .set({ status: "released", releasedAt: new Date() })
+      .where(eq(walletHolds.id, hold.id))
+      .returning();
+
+    await tx.insert(walletLedgerEntries).values({
+      id: crypto.randomUUID(),
+      walletId: wallet.id,
+      merchantId: params.merchantId,
+      journalId: `jrn_rel_${hold.id}`,
+      entryType: "release",
+      direction: "credit",
+      amountMinor: hold.amountMinor,
+      balanceAfterMinor: Number(updatedWallet.availableMinor),
+      currency: wallet.currency,
+      counterparty: "Reserve Hold Release",
+      description: `Released hold: ${hold.reason}`,
+      reference: `hld:${hold.id}:release`,
+      actorUid: params.actorUid,
+      actorEmail: params.actorEmail,
+    });
+
+    return {
+      hold: {
+        id: releasedHold.id,
+        walletId: releasedHold.walletId,
+        amountMinor: String(releasedHold.amountMinor),
+        currency: releasedHold.currency,
+        reason: releasedHold.reason,
+        status: releasedHold.status,
+        createdAt: releasedHold.createdAt.toISOString(),
+        releasedAt: releasedHold.releasedAt?.toISOString() ?? null,
+      },
+      wallet: serializeWallet(updatedWallet),
+    };
   });
 }
 

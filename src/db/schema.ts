@@ -24,6 +24,10 @@ export const merchants = pgTable("merchants", {
   country: text("country").notNull().default("GH"),
   businessType: text("business_type").notNull().default("registered_company"),
   environment: text("environment").notNull().default("sandbox"),
+  kycTier: text("kyc_tier").notNull().default("unverified"), // unverified | basic | verified_id | full_business
+  requireIndependentApproval: boolean("require_independent_approval").notNull().default(true),
+  beneficiaryCoolingOffHours: integer("beneficiary_cooling_off_hours").notNull().default(24),
+  apiKeyMaxAgeDays: integer("api_key_max_age_days").notNull().default(90),
   createdByUid: text("created_by_uid").notNull(),
   createdAt: timestamp("created_at").defaultNow().notNull(),
 });
@@ -540,16 +544,30 @@ export const apiAuditEvents = pgTable(
   {
     id: text("id").primaryKey(),
     merchantId: text("merchant_id").notNull(),
+    seq: integer("seq"),
+    correlationId: text("correlation_id"),
     actorUid: text("actor_uid"),
     actorEmail: text("actor_email"),
+    actorRole: text("actor_role"),
+    actorIp: text("actor_ip"),
+    userAgent: text("user_agent"),
+    sessionId: text("session_id"),
     action: text("action").notNull(),
     resourceType: text("resource_type").notNull(),
     resourceId: text("resource_id"),
     summary: text("summary").notNull(),
+    beforeStateJson: text("before_state_json"),
+    afterStateJson: text("after_state_json"),
     metadataJson: text("metadata_json").notNull().default("{}"),
+    prevHash: text("prev_hash"),
+    eventHash: text("event_hash"),
     createdAt: timestamp("created_at").defaultNow().notNull(),
   },
-  (table) => [index("api_audit_events_merchant_idx").on(table.merchantId)]
+  (table) => [
+    index("api_audit_events_merchant_idx").on(table.merchantId),
+    index("api_audit_events_merchant_seq_idx").on(table.merchantId, table.seq),
+    index("api_audit_events_correlation_idx").on(table.correlationId),
+  ]
 );
 
 export const apiKeys = pgTable(
@@ -793,7 +811,11 @@ export const walletBeneficiaries = pgTable(
     accountNumber: text("account_number").notNull(),
     routingCode: text("routing_code"),
     country: text("country").notNull().default("GH"),
-    verified: boolean("verified").notNull().default(true),
+    verified: boolean("verified").notNull().default(false),
+    trustStatus: text("trust_status").notNull().default("cooling_off"), // "cooling_off" | "trusted" | "blocked"
+    trustedAt: timestamp("trusted_at"),
+    addedByUid: text("added_by_uid"),
+    addedByEmail: text("added_by_email"),
     createdAt: timestamp("created_at").defaultNow().notNull(),
   },
   (table) => [index("wallet_beneficiaries_merchant_idx").on(table.merchantId)]
@@ -899,3 +921,206 @@ export const walletPaymentRequests = pgTable(
   (table) => [index("wallet_payment_requests_merchant_idx").on(table.merchantId)]
 );
 
+/* ------------------------------------------------------------------ */
+/* SmartPay Security, Identity Verification (KYC/KYB) & Traceability  */
+/* ------------------------------------------------------------------ */
+
+export const identityVerifications = pgTable("identity_verifications", {
+  id: text("id").primaryKey(),
+  merchantId: text("merchant_id")
+    .notNull()
+    .unique()
+    .references(() => merchants.id, { onDelete: "cascade" }),
+  tier: text("tier").notNull().default("unverified"), // unverified | basic | verified_id | full_business
+  status: text("status").notNull().default("not_started"), // not_started | submitted | under_review | approved | additional_info_required | rejected | expired
+  providerMode: text("provider_mode").notNull().default("manual_review"),
+  legalEntityName: text("legal_entity_name"),
+  reviewerUid: text("reviewer_uid"),
+  reviewerEmail: text("reviewer_email"),
+  decisionNotes: text("decision_notes"),
+  submittedAt: timestamp("submitted_at"),
+  reviewedAt: timestamp("reviewed_at"),
+  updatedAt: timestamp("updated_at").defaultNow().notNull(),
+  createdAt: timestamp("created_at").defaultNow().notNull(),
+});
+
+export const identityDocuments = pgTable(
+  "identity_documents",
+  {
+    id: text("id").primaryKey(),
+    merchantId: text("merchant_id")
+      .notNull()
+      .references(() => merchants.id, { onDelete: "cascade" }),
+    verificationId: text("verification_id")
+      .notNull()
+      .references(() => identityVerifications.id, { onDelete: "cascade" }),
+    submittedByUid: text("submitted_by_uid").notNull(),
+    submittedByEmail: text("submitted_by_email").notNull(),
+    documentType: text("document_type").notNull(), // national_id | passport | drivers_license | business_registration | tax_id
+    issuingCountry: text("issuing_country").notNull(),
+    legalName: text("legal_name").notNull(),
+    numberCiphertext: text("number_ciphertext").notNull(),
+    numberIv: text("number_iv").notNull(),
+    numberAuthTag: text("number_auth_tag").notNull(),
+    keyVersion: text("key_version").notNull().default("v1"),
+    maskedNumber: text("masked_number").notNull(),
+    blindHash: text("blind_hash").notNull(),
+    expiryDate: text("expiry_date"),
+    fileName: text("file_name"),
+    fileMimeType: text("file_mime_type"),
+    fileSizeBytes: integer("file_size_bytes"),
+    fileSha256: text("file_sha256"),
+    status: text("status").notNull().default("submitted"), // submitted | under_review | approved | additional_info_required | rejected | expired
+    duplicateFlag: boolean("duplicate_flag").notNull().default(false),
+    watchlistFlag: boolean("watchlist_flag").notNull().default(false),
+    reviewReason: text("review_reason"),
+    reviewedByEmail: text("reviewed_by_email"),
+    reviewedAt: timestamp("reviewed_at"),
+    createdAt: timestamp("created_at").defaultNow().notNull(),
+    updatedAt: timestamp("updated_at").defaultNow().notNull(),
+  },
+  (table) => [
+    index("identity_docs_merchant_idx").on(table.merchantId),
+    index("identity_docs_blind_hash_idx").on(table.blindHash),
+    index("identity_docs_status_idx").on(table.status),
+  ]
+);
+
+export const watchlistHashes = pgTable(
+  "watchlist_hashes",
+  {
+    id: text("id").primaryKey(),
+    merchantId: text("merchant_id")
+      .notNull()
+      .references(() => merchants.id, { onDelete: "cascade" }),
+    blindHash: text("blind_hash").notNull(),
+    label: text("label").notNull(),
+    reason: text("reason").notNull(),
+    addedByEmail: text("added_by_email").notNull(),
+    createdAt: timestamp("created_at").defaultNow().notNull(),
+  },
+  (table) => [
+    uniqueIndex("watchlist_hashes_merchant_hash_idx").on(table.merchantId, table.blindHash),
+  ]
+);
+
+export const userMfaFactors = pgTable(
+  "user_mfa_factors",
+  {
+    id: text("id").primaryKey(),
+    userId: text("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    methodType: text("method_type").notNull(), // totp | webauthn
+    name: text("name").notNull(),
+    secretCiphertext: text("secret_ciphertext").notNull(),
+    secretIv: text("secret_iv").notNull(),
+    secretAuthTag: text("secret_auth_tag").notNull(),
+    keyVersion: text("key_version").notNull().default("v1"),
+    isVerified: boolean("is_verified").notNull().default(false),
+    isPrimary: boolean("is_primary").notNull().default(false),
+    lastCounterStep: integer("last_counter_step"),
+    lastUsedAt: timestamp("last_used_at"),
+    createdAt: timestamp("created_at").defaultNow().notNull(),
+  },
+  (table) => [index("user_mfa_factors_user_idx").on(table.userId)]
+);
+
+export const userRecoveryCodes = pgTable(
+  "user_recovery_codes",
+  {
+    id: text("id").primaryKey(),
+    userId: text("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    codeHash: text("code_hash").notNull(),
+    usedAt: timestamp("used_at"),
+    createdAt: timestamp("created_at").defaultNow().notNull(),
+  },
+  (table) => [index("user_recovery_codes_user_idx").on(table.userId)]
+);
+
+export const userDeviceSessions = pgTable(
+  "user_device_sessions",
+  {
+    id: text("id").primaryKey(),
+    userId: text("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    merchantId: text("merchant_id")
+      .notNull()
+      .references(() => merchants.id, { onDelete: "cascade" }),
+    deviceFingerprint: text("device_fingerprint").notNull(),
+    deviceLabel: text("device_label").notNull(),
+    userAgent: text("user_agent"),
+    ipAddress: text("ip_address"),
+    authProvider: text("auth_provider").notNull().default("firebase"),
+    createdAt: timestamp("created_at").defaultNow().notNull(),
+    lastSeenAt: timestamp("last_seen_at").defaultNow().notNull(),
+    expiresAt: timestamp("expires_at").notNull(),
+    revokedAt: timestamp("revoked_at"),
+    revokeReason: text("revoke_reason"),
+  },
+  (table) => [
+    index("user_device_sessions_user_idx").on(table.userId),
+    index("user_device_sessions_merchant_idx").on(table.merchantId),
+  ]
+);
+
+export const loginSecurityEvents = pgTable(
+  "login_security_events",
+  {
+    id: text("id").primaryKey(),
+    userId: text("user_id").references(() => users.id, { onDelete: "set null" }),
+    merchantId: text("merchant_id").notNull(),
+    email: text("email").notNull(),
+    event: text("event").notNull(),
+    outcome: text("outcome").notNull(), // success | denied | pending
+    reasonCode: text("reason_code"),
+    ipAddress: text("ip_address"),
+    userAgent: text("user_agent"),
+    sessionId: text("session_id"),
+    correlationId: text("correlation_id"),
+    createdAt: timestamp("created_at").defaultNow().notNull(),
+  },
+  (table) => [
+    index("login_security_events_merchant_idx").on(table.merchantId),
+    index("login_security_events_user_idx").on(table.userId),
+  ]
+);
+
+export const stepUpProofs = pgTable(
+  "step_up_proofs",
+  {
+    id: text("id").primaryKey(),
+    userId: text("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    merchantId: text("merchant_id").notNull(),
+    sessionId: text("session_id"),
+    actionType: text("action_type").notNull(),
+    targetId: text("target_id"),
+    tokenHash: text("token_hash").notNull().unique(),
+    ipAddress: text("ip_address"),
+    expiresAt: timestamp("expires_at").notNull(),
+    consumedAt: timestamp("consumed_at"),
+    createdAt: timestamp("created_at").defaultNow().notNull(),
+  },
+  (table) => [index("step_up_proofs_user_idx").on(table.userId)]
+);
+
+export const merchantIpAllowlist = pgTable(
+  "merchant_ip_allowlist",
+  {
+    id: text("id").primaryKey(),
+    merchantId: text("merchant_id")
+      .notNull()
+      .references(() => merchants.id, { onDelete: "cascade" }),
+    cidrOrIp: text("cidr_or_ip").notNull(),
+    label: text("label").notNull(),
+    active: boolean("active").notNull().default(true),
+    createdByEmail: text("created_by_email").notNull(),
+    createdAt: timestamp("created_at").defaultNow().notNull(),
+  },
+  (table) => [index("merchant_ip_allowlist_merchant_idx").on(table.merchantId)]
+);

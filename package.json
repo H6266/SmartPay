@@ -10,6 +10,7 @@
     "dev": "tsx server.ts",
     "start": "NODE_ENV=production tsx server.ts",
     "test": "turbo run test",
+    "test:security": "tsx --test src/lib/__tests__/security.test.ts",
     "test:watch": "turbo run test:watch --parallel",
     "lint": "npm run lint --workspace=@era/engine && npm run lint --workspace=@era/sdk && npm run lint --workspace=@era/worker && npm run lint --workspace=@era/api && npm run lint --workspace=@era/merchant-portal",
     "clean": "turbo run clean",

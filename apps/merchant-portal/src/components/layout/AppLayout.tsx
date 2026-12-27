@@ -100,8 +100,10 @@ export const merchantNavigationTree: ScopedGroup[] = [
       { id: "/risk", label: "Risk & Fraud Engine", to: "/risk", scope: "risk:read" },
       { id: "/risk-reviews", label: "Review Queue", to: "/risk-reviews", scope: "risk:read" },
       { id: "/approvals", label: "Approval Workflows", to: "/approvals", scope: "approvals:read" },
+      { id: "/identity", label: "Identity & KYB Vault", to: "/identity", scope: "identity:read" },
+      { id: "/traceability", label: "Traceability Explorer", to: "/traceability", scope: "trace:read" },
       { id: "/team", label: "Team & Roles", to: "/team", scope: "team:read" },
-      { id: "/security", label: "Sign-in & Audit Activity", to: "/security" },
+      { id: "/security", label: "Security Center", to: "/security" },
     ],
   },
   {

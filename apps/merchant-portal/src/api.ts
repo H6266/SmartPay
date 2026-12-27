@@ -396,7 +396,12 @@ export type ApiScope =
   | "team:read"
   | "team:write"
   | "approvals:read"
-  | "approvals:write";
+  | "approvals:write"
+  | "identity:read"
+  | "identity:write"
+  | "identity:review"
+  | "trace:read"
+  | "security:write";
 
 export interface ApiKeyRecord {
   id: string;
@@ -640,6 +645,9 @@ export interface WalletBeneficiaryRecord {
   routingCode: string | null;
   country: string;
   verified: boolean;
+  trustStatus?: "cooling_off" | "trusted" | "blocked";
+  trustedAt?: string | null;
+  addedByEmail?: string | null;
   createdAt: string;
 }
 
@@ -1276,16 +1284,28 @@ export const portalApi = {
     ),
   getApiKeys: async () => (await request<{ apiKeys: ApiKeyRecord[] }>("/api-keys")).apiKeys,
   getApiKeyAudit: async () => (await request<{ events: ApiKeyAuditEvent[] }>("/api-keys/audit")).events,
-  createApiKey: async (body: { name: string; scopes: ApiScope[] }, csrfToken: string) =>
+  createApiKey: async (
+    body: { name: string; scopes: ApiScope[] },
+    csrfToken: string,
+    stepUpToken?: string
+  ) =>
     (await request<{ apiKey: IssuedApiKey }>(
       "/api-keys",
-      { method: "POST", body: JSON.stringify(body) },
+      {
+        method: "POST",
+        headers: stepUpToken ? { "X-Step-Up-Token": stepUpToken } : undefined,
+        body: JSON.stringify(body),
+      },
       csrfToken
     )).apiKey,
-  rotateApiKey: async (id: string, csrfToken: string) =>
+  rotateApiKey: async (id: string, csrfToken: string, stepUpToken?: string) =>
     (await request<{ apiKey: IssuedApiKey }>(
       `/api-keys/${encodeURIComponent(id)}/rotate`,
-      { method: "POST", body: JSON.stringify({}) },
+      {
+        method: "POST",
+        headers: stepUpToken ? { "X-Step-Up-Token": stepUpToken } : undefined,
+        body: JSON.stringify({}),
+      },
       csrfToken
     )).apiKey,
   revokeApiKey: (id: string, csrfToken: string) =>
@@ -1763,9 +1783,10 @@ export const portalApi = {
       method: "POST",
       body: JSON.stringify(body),
     })).wallet,
-  updateWalletStatus: async (id: string, status: "active" | "frozen") =>
+  updateWalletStatus: async (id: string, status: "active" | "frozen", stepUpToken?: string) =>
     (await request<{ wallet: WalletRecord }>(`/api/wallets/${encodeURIComponent(id)}/status`, {
       method: "PATCH",
+      headers: stepUpToken ? { "X-Step-Up-Token": stepUpToken } : undefined,
       body: JSON.stringify({ status }),
     })).wallet,
   getWalletLedger: async (walletId?: string) =>
@@ -1810,7 +1831,8 @@ export const portalApi = {
       amountMinor: number;
       memo?: string;
     },
-    idempotencyKey: string
+    idempotencyKey: string,
+    stepUpToken?: string
   ) =>
     request<{
       transfer: WalletTransferRecord;
@@ -1818,7 +1840,10 @@ export const portalApi = {
       destinationWallet: WalletRecord;
     }>("/api/wallets/transfers/internal", {
       method: "POST",
-      headers: { "Idempotency-Key": idempotencyKey },
+      headers: {
+        "Idempotency-Key": idempotencyKey,
+        ...(stepUpToken ? { "X-Step-Up-Token": stepUpToken } : {}),
+      },
       body: JSON.stringify(body),
     }),
   payoutFromWallet: (
@@ -1835,7 +1860,8 @@ export const portalApi = {
       recurrenceRule?: "daily" | "weekly" | "biweekly" | "monthly" | null;
       memo?: string;
     },
-    idempotencyKey: string
+    idempotencyKey: string,
+    stepUpToken?: string
   ) =>
     request<{
       transfer: WalletTransferRecord;
@@ -1843,25 +1869,32 @@ export const portalApi = {
       approvalRequestId?: string;
     }>("/api/wallets/transfers/payout", {
       method: "POST",
-      headers: { "Idempotency-Key": idempotencyKey },
+      headers: {
+        "Idempotency-Key": idempotencyKey,
+        ...(stepUpToken ? { "X-Step-Up-Token": stepUpToken } : {}),
+      },
       body: JSON.stringify(body),
     }),
-  bulkTransferFromWallet: (body: {
-    sourceWalletId: string;
-    items: Array<{
-      recipient: string;
-      accountNumber: string;
-      destinationRail: "smartpay_wallet" | "bank_transfer" | "mobile_money";
-      subProvider: string;
-      amountMinor: number;
-      memo?: string;
-    }>;
-  }) =>
+  bulkTransferFromWallet: (
+    body: {
+      sourceWalletId: string;
+      items: Array<{
+        recipient: string;
+        accountNumber: string;
+        destinationRail: "smartpay_wallet" | "bank_transfer" | "mobile_money";
+        subProvider: string;
+        amountMinor: number;
+        memo?: string;
+      }>;
+    },
+    stepUpToken?: string
+  ) =>
     request<{
       bulkBatchId: string;
       results: Array<{ recipient: string; status: string; transferId?: string; error?: string }>;
     }>("/api/wallets/transfers/bulk", {
       method: "POST",
+      headers: stepUpToken ? { "X-Step-Up-Token": stepUpToken } : undefined,
       body: JSON.stringify(body),
     }),
   quoteWalletFx: async (body: {
@@ -1907,6 +1940,19 @@ export const portalApi = {
       method: "POST",
       body: JSON.stringify(body),
     })).beneficiary,
+  updateWalletBeneficiaryTrust: async (
+    id: string,
+    trustStatus: "trusted" | "cooling_off" | "blocked",
+    stepUpToken?: string
+  ) =>
+    (await request<{ beneficiary: WalletBeneficiaryRecord }>(
+      `/api/wallets/beneficiaries/${encodeURIComponent(id)}/trust`,
+      {
+        method: "PATCH",
+        headers: stepUpToken ? { "X-Step-Up-Token": stepUpToken } : undefined,
+        body: JSON.stringify({ trustStatus }),
+      }
+    )).beneficiary,
   deleteWalletBeneficiary: (id: string) =>
     request<void>(`/api/wallets/beneficiaries/${encodeURIComponent(id)}`, { method: "DELETE" }),
   getWalletRequests: async () =>
@@ -1921,9 +1967,10 @@ export const portalApi = {
       method: "POST",
       body: JSON.stringify(body),
     })).request,
-  payWalletRequest: (id: string, payerWalletId: string) =>
+  payWalletRequest: (id: string, payerWalletId: string, stepUpToken?: string) =>
     request<{ transfer: WalletTransferRecord }>(`/api/wallets/requests/${encodeURIComponent(id)}/pay`, {
       method: "POST",
+      headers: stepUpToken ? { "X-Step-Up-Token": stepUpToken } : undefined,
       body: JSON.stringify({ payerWalletId }),
     }),
 };

@@ -4,10 +4,8 @@ import {
   ArrowUpRight,
   BarChart3,
   BookOpenText,
-  Building2,
   CreditCard,
   FileSpreadsheet,
-  Fingerprint,
   Globe2,
   Headphones,
   KeyRound,
@@ -68,6 +66,9 @@ const WalletsPage = lazy(() => import("./features/wallets/WalletsPage"));
 const RechargeWalletPage = lazy(() => import("./features/wallets/RechargeWalletPage"));
 const TransferHubPage = lazy(() => import("./features/wallets/TransferHubPage"));
 const BeneficiariesPage = lazy(() => import("./features/wallets/BeneficiariesPage"));
+const IdentityVerificationPage = lazy(() => import("./features/identity/IdentityVerificationPage"));
+const SecurityCenterPage = lazy(() => import("./features/security/SecurityCenterPage"));
+const TraceabilityExplorerPage = lazy(() => import("./features/traceability/TraceabilityExplorerPage"));
 
 function FeatureLoading() {
   return (
@@ -275,36 +276,22 @@ function App() {
             <Route
               path="/business-profile"
               element={
-                <BusinessCapabilityPage
-                  eyebrow="Settings"
-                  title="Business profile & KYB"
-                  description="Manage legal entity details, beneficial ownership records, and verification status for production settlement."
-                  icon={Building2}
-                  items={[
-                    { title: "Legal entity details", description: "Maintain registered name, trading name, jurisdiction, and tax identifier." },
-                    { title: "KYB documents", description: "Upload incorporation records and proof of authority securely (10MB cap)." },
-                    { title: "Verification lifecycle", description: "Track status transitions from In Progress through Approved production access." },
-                  ]}
-                  related={[{ label: "Team & Roles", to: "/team" }, { label: "Refund & Risk Policies", to: "/settings" }]}
-                />
+                <ScopeRequired scope="identity:read">
+                  <IdentityVerificationPage />
+                </ScopeRequired>
+              }
+            />
+            <Route
+              path="/identity"
+              element={
+                <ScopeRequired scope="identity:read">
+                  <IdentityVerificationPage />
+                </ScopeRequired>
               }
             />
             <Route
               path="/security-settings"
-              element={
-                <BusinessCapabilityPage
-                  eyebrow="Settings"
-                  title="Security & passkeys"
-                  description="Control MFA enrollment, passkey/biometric credentials, active sessions, and password policies."
-                  icon={Fingerprint}
-                  items={[
-                    { title: "Two-factor authentication", description: "Require authenticator codes or hardware keys for sensitive mutations." },
-                    { title: "Passkeys & biometrics", description: "Register WebAuthn platform authenticators for passwordless sign-in." },
-                    { title: "Session revocation", description: "Review device fingerprints and terminate active browser sessions immediately." },
-                  ]}
-                  related={[{ label: "Sign-in & Audit Activity", to: "/security" }, { label: "Team & Roles", to: "/team" }]}
-                />
-              }
+              element={<SecurityCenterPage />}
             />
             <Route
               path="/international"
@@ -387,7 +374,16 @@ function App() {
             <Route path="/webhooks" element={<ScopeRequired scope="webhooks:read"><WebhooksPage /></ScopeRequired>} />
             <Route path="/developer" element={<ScopeRequired anyOf={["api_keys:read", "webhooks:read"]}><DeveloperPage /></ScopeRequired>} />
             <Route path="/settings" element={<ScopeRequired anyOf={["policies:read", "policies:write"]}><RefundSettingsPage /></ScopeRequired>} />
-            <Route path="/security" element={<SecurityActivityPage />} />
+            <Route path="/security" element={<SecurityCenterPage />} />
+            <Route
+              path="/traceability"
+              element={
+                <ScopeRequired scope="trace:read">
+                  <TraceabilityExplorerPage />
+                </ScopeRequired>
+              }
+            />
+            <Route path="/security-activity-legacy" element={<SecurityActivityPage />} />
             <Route path="*" element={<Navigate to="/" replace />} />
           </Route>
         </Routes>

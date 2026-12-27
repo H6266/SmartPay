@@ -14,11 +14,13 @@ import {
 } from "lucide-react";
 import { useState, type FormEvent } from "react";
 import { Link } from "react-router-dom";
-import { portalApi, type SupportedCurrency, type WalletRecord } from "../../api";
+import { ApiError, portalApi, type SupportedCurrency, type WalletRecord } from "../../api";
+import { StepUpModal } from "../../components/security/StepUpModal";
 import { PageHeader } from "../../components/ui/PageHeader";
 import { maskAmount } from "../../components/wallet/HeaderBalanceWidget";
 import { useWalletBalance } from "../../components/wallet/WalletBalanceContext";
 import { formatMinorUnits } from "../../format";
+import { securityPortalApi } from "../../security-api";
 import { usePortalSession } from "../../session-context";
 
 const CURRENCIES: SupportedCurrency[] = ["USD", "EUR", "GBP", "GHS", "NGN", "KES", "UGX", "ZAR"];
@@ -52,6 +54,14 @@ export default function WalletsPage() {
   const [holdWallet, setHoldWallet] = useState<WalletRecord | null>(null);
   const [holdAmount, setHoldAmount] = useState("");
   const [holdReason, setHoldReason] = useState("");
+  const [pendingUnfreeze, setPendingUnfreeze] = useState<WalletRecord | null>(null);
+
+  const securityOverviewQuery = useQuery({
+    queryKey: ["security-overview"],
+    queryFn: securityPortalApi.getOverview,
+    retry: false,
+  });
+  const mfaEnabled = securityOverviewQuery.data?.mfaEnabled ?? true;
 
   const customersQuery = useQuery({
     queryKey: ["customers"],
@@ -92,16 +102,24 @@ export default function WalletsPage() {
   });
 
   const statusMutation = useMutation({
-    mutationFn: ({ id, status }: { id: string; status: "active" | "frozen" }) =>
-      portalApi.updateWalletStatus(id, status),
+    mutationFn: ({ id, status, stepUpToken }: { id: string; status: "active" | "frozen"; stepUpToken?: string }) =>
+      portalApi.updateWalletStatus(id, status, stepUpToken),
     onSuccess: async (wallet) => {
+      setPendingUnfreeze(null);
       setFeedback({
         kind: "success",
         text: `Wallet ${wallet.walletNumber} marked ${wallet.status}.`,
       });
       await refetchWallets();
     },
-    onError: (err) => {
+    onError: (err, variables) => {
+      if (err instanceof ApiError && err.code === "step_up_required" && variables.status === "active") {
+        const target = wallets.find((w) => w.id === variables.id) ?? null;
+        if (target) {
+          setPendingUnfreeze(target);
+          return;
+        }
+      }
       setFeedback({
         kind: "error",
         text: err instanceof Error ? err.message : "Could not update wallet status.",
@@ -635,6 +653,24 @@ export default function WalletsPage() {
           </div>
         </section>
       )}
+      <StepUpModal
+        open={Boolean(pendingUnfreeze)}
+        actionType="wallet_unfreeze"
+        actionLabel={
+          pendingUnfreeze
+            ? `Unfreeze wallet ${pendingUnfreeze.walletNumber} (${pendingUnfreeze.currency})`
+            : "Unfreeze wallet"
+        }
+        targetId={pendingUnfreeze?.id ?? null}
+        mfaEnabled={mfaEnabled}
+        onClose={() => setPendingUnfreeze(null)}
+        onVerified={(proofToken) => {
+          const target = pendingUnfreeze;
+          setPendingUnfreeze(null);
+          if (!target) return;
+          statusMutation.mutate({ id: target.id, status: "active", stepUpToken: proofToken });
+        }}
+      />
     </div>
   );
 }

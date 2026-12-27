@@ -11,6 +11,7 @@ import {
   invoices,
   ledgerEntries,
   merchantBalances,
+  merchants,
   outboxEvents,
   paymentLinks,
   refundPolicies,
@@ -26,6 +27,10 @@ import {
   type SupportedCurrency,
   type SupportedPaymentMethod,
 } from "./roles.ts";
+import {
+  executeApprovedWalletPayoutInTx,
+  rejectApprovedWalletPayoutInTx,
+} from "./wallet-engine.ts";
 
 export class EraHttpError extends Error {
   constructor(
@@ -1059,15 +1064,24 @@ export async function resolveApprovalRequestAtomically(input: {
     if (requestRow.status !== "pending") {
       throw new EraHttpError(409, "already_resolved", "This approval request is already resolved.");
     }
+    const [merchantRow] = await tx
+      .select({ requireIndependentApproval: merchants.requireIndependentApproval })
+      .from(merchants)
+      .where(eq(merchants.id, input.merchantId))
+      .limit(1);
+    const strictDualControl = merchantRow?.requireIndependentApproval ?? true;
+
     if (
       input.decision === "approve" &&
       requestRow.requestedByUid === input.approverUid &&
-      input.approverRole !== "owner"
+      (strictDualControl || input.approverRole !== "owner")
     ) {
       throw new EraHttpError(
         403,
         "self_approval_forbidden",
-        "An independent approver must approve this request."
+        strictDualControl
+          ? "Strict dual-control is active: a second independent approver must approve this request."
+          : "An independent approver must approve this request."
       );
     }
 
@@ -1091,6 +1105,11 @@ export async function resolveApprovalRequestAtomically(input: {
       at: new Date().toISOString(),
     });
 
+    const payload = JSON.parse(requestRow.payloadJson) as Record<string, unknown>;
+    const isWalletPayout =
+      payload.kind === "wallet_payout" ||
+      (typeof payload.sourceWalletId === "string" && payload.sourceWalletId.length > 0);
+
     if (input.decision === "reject") {
       await tx
         .update(approvalRequests)
@@ -1101,6 +1120,13 @@ export async function resolveApprovalRequestAtomically(input: {
           updatedAt: new Date(),
         })
         .where(eq(approvalRequests.id, requestRow.id));
+
+      if (isWalletPayout) {
+        await rejectApprovedWalletPayoutInTx(tx, {
+          merchantId: input.merchantId,
+          approvalRequestId: requestRow.id,
+        });
+      }
 
       await tx.insert(apiAuditEvents).values({
         id: crypto.randomUUID(),
@@ -1132,7 +1158,6 @@ export async function resolveApprovalRequestAtomically(input: {
       };
     }
 
-    const payload = JSON.parse(requestRow.payloadJson) as Record<string, unknown>;
     if (requestRow.actionType === "refund") {
       await applyRefundInsideTx(tx, {
         merchantId: input.merchantId,
@@ -1143,11 +1168,30 @@ export async function resolveApprovalRequestAtomically(input: {
         actorUid: input.approverUid,
         actorEmail: input.approverEmail,
       });
+    } else if (requestRow.actionType === "transfer" && isWalletPayout) {
+      await executeApprovedWalletPayoutInTx(tx, {
+        merchantId: input.merchantId,
+        approvalRequestId: requestRow.id,
+        payload,
+        approverUid: input.approverUid,
+        approverEmail: input.approverEmail,
+      });
     } else if (requestRow.actionType === "transfer") {
+      const sourceAccount =
+        typeof payload.sourceAccount === "string" ? payload.sourceAccount.trim() : "";
+      const destinationAccount =
+        typeof payload.destinationAccount === "string" ? payload.destinationAccount.trim() : "";
+      if (!sourceAccount || !destinationAccount) {
+        throw new EraHttpError(
+          400,
+          "invalid_approval_payload",
+          "Transfer approval payload is missing valid source or destination account."
+        );
+      }
       await applyTransferInsideTx(tx, {
         merchantId: input.merchantId,
-        sourceAccount: String(payload.sourceAccount),
-        destinationAccount: String(payload.destinationAccount),
+        sourceAccount,
+        destinationAccount,
         amountMinor: Number(payload.amountMinor),
         currency: String(payload.currency),
         description: payload.description ? String(payload.description) : null,

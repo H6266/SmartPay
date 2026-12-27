@@ -2,15 +2,19 @@ import crypto from "node:crypto";
 import type { NextFunction, Request, Response } from "express";
 import type { DecodedIdToken } from "firebase-admin/auth";
 import { and, eq } from "drizzle-orm";
-import { db } from "../db/index.ts";
+import { db, isDatabaseConfigured, isDatabaseUnavailableError } from "../db/index.ts";
 import {
   approvalPolicies,
   fraudRules,
+  loginSecurityEvents,
+  merchantIpAllowlist,
   merchantMemberships,
   merchants,
   teamInvitations,
+  userDeviceSessions,
   users,
 } from "../db/schema.ts";
+import { matchesCidrOrIp, normalizeClientIp, sha256Hex } from "../lib/crypto-vault.ts";
 import { adminAuth } from "../lib/firebase-admin.ts";
 import { getScopesForRole, type EraRole, type EraScope } from "../lib/roles.ts";
 
@@ -30,11 +34,43 @@ export interface AuthenticatedContext {
   scopes: EraScope[];
   environment: "sandbox" | "live";
   csrfToken: string;
+  sessionId: string;
+  clientIp: string;
+  userAgent: string;
+  correlationId: string;
 }
 
 export interface AuthRequest extends Request {
   decodedToken?: DecodedIdToken;
   eraAuth?: AuthenticatedContext;
+  correlationId?: string;
+}
+
+function summarizeDevice(userAgent: string): string {
+  const ua = userAgent.toLowerCase();
+  const os = ua.includes("mac")
+    ? "macOS"
+    : ua.includes("windows")
+      ? "Windows"
+      : ua.includes("android")
+        ? "Android"
+        : ua.includes("iphone") || ua.includes("ipad")
+          ? "iOS"
+          : ua.includes("linux")
+            ? "Linux"
+            : "Unknown OS";
+  const browser = ua.includes("edg/")
+    ? "Edge"
+    : ua.includes("chrome/")
+      ? "Chrome"
+      : ua.includes("firefox/")
+        ? "Firefox"
+        : ua.includes("safari/")
+          ? "Safari"
+          : ua.includes("curl")
+            ? "curl"
+            : "Browser";
+  return `${browser} on ${os}`;
 }
 
 async function seedNewMerchantDefaults(merchantId: string): Promise<void> {
@@ -262,11 +298,7 @@ export async function syncUserAndMemberships(
       ? memberships.find((m) => m.merchantId === requestedMerchantId)
       : undefined) ?? memberships[0];
 
-  const csrfToken = crypto
-    .createHash("sha256")
-    .update(`${uid}:${selected.merchantId}`)
-    .digest("hex")
-    .slice(0, 32);
+  const csrfToken = crypto.randomBytes(24).toString("hex");
 
   return {
     userId: userRow.id,
@@ -279,6 +311,10 @@ export async function syncUserAndMemberships(
     scopes: getScopesForRole(selected.role),
     environment: selected.environment,
     csrfToken,
+    sessionId: "",
+    clientIp: "unknown",
+    userAgent: "",
+    correlationId: "",
   };
 }
 
@@ -315,14 +351,138 @@ export async function requireFirebaseAuth(
   }
 
   try {
+    if (!isDatabaseConfigured) {
+      res.status(503).json({
+        error: "database_unavailable",
+        message:
+          "Database is not connected yet. Provision Cloud SQL from the integrations menu (or set SQL_HOST/DATABASE_URL) to enable live accounts. Preview mode is available at /demo and /admin-demo.",
+      });
+      return;
+    }
     const requestedMerchant =
       typeof req.headers["x-merchant-id"] === "string"
         ? req.headers["x-merchant-id"].trim()
         : undefined;
+    const clientIp = normalizeClientIp(req.ip || req.socket.remoteAddress);
+    const userAgent = String(req.headers["user-agent"] ?? "").slice(0, 240);
+    const correlationId =
+      req.correlationId ||
+      (typeof req.headers["x-correlation-id"] === "string" && req.headers["x-correlation-id"].trim()) ||
+      `cor_${crypto.randomUUID().replace(/-/g, "").slice(0, 14)}`;
+
     req.decodedToken = decoded;
-    req.eraAuth = await syncUserAndMemberships(decoded, requestedMerchant);
+    const ctx = await syncUserAndMemberships(decoded, requestedMerchant);
+
+    // Track / enforce device session state so remote session revocation takes effect immediately.
+    const deviceFingerprint = sha256Hex(`${ctx.userId}:${ctx.selectedMerchantId}:${userAgent}`);
+    const sessionId = `ses_${deviceFingerprint.slice(0, 20)}`;
+
+    const existingSessions = await db
+      .select()
+      .from(userDeviceSessions)
+      .where(eq(userDeviceSessions.id, sessionId))
+      .limit(1);
+
+    if (existingSessions[0]?.revokedAt) {
+      res.status(401).json({
+        error: "session_revoked",
+        message: "This device session was revoked. Please sign in again from an authorized device.",
+      });
+      return;
+    }
+
+    if (!existingSessions[0]) {
+      await db
+        .insert(userDeviceSessions)
+        .values({
+          id: sessionId,
+          userId: ctx.userId,
+          merchantId: ctx.selectedMerchantId,
+          deviceFingerprint,
+          deviceLabel: summarizeDevice(userAgent),
+          userAgent,
+          ipAddress: clientIp,
+          authProvider: String(decoded.firebase?.sign_in_provider ?? "firebase"),
+          expiresAt: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000),
+        })
+        .onConflictDoNothing();
+      await db
+        .insert(loginSecurityEvents)
+        .values({
+          id: `lse_${crypto.randomUUID().replace(/-/g, "").slice(0, 14)}`,
+          userId: ctx.userId,
+          merchantId: ctx.selectedMerchantId,
+          email: ctx.email,
+          event: "login_succeeded",
+          outcome: "success",
+          reasonCode: "new_device_session",
+          ipAddress: clientIp,
+          userAgent,
+          sessionId,
+          correlationId,
+        })
+        .catch(() => {});
+    } else if (Date.now() - existingSessions[0].lastSeenAt.getTime() > 60_000) {
+      await db
+        .update(userDeviceSessions)
+        .set({ lastSeenAt: new Date(), ipAddress: clientIp })
+        .where(eq(userDeviceSessions.id, sessionId))
+        .catch(() => {});
+    }
+
+    // Enforce merchant IP allowlist when active entries exist (allowlist management skipped only? No: always enforce on workspace APIs).
+    const allowlistRows = await db
+      .select()
+      .from(merchantIpAllowlist)
+      .where(
+        and(
+          eq(merchantIpAllowlist.merchantId, ctx.selectedMerchantId),
+          eq(merchantIpAllowlist.active, true)
+        )
+      );
+    if (
+      allowlistRows.length > 0 &&
+      !allowlistRows.some((row) => matchesCidrOrIp(clientIp, row.cidrOrIp))
+    ) {
+      await db
+        .insert(loginSecurityEvents)
+        .values({
+          id: `lse_${crypto.randomUUID().replace(/-/g, "").slice(0, 14)}`,
+          userId: ctx.userId,
+          merchantId: ctx.selectedMerchantId,
+          email: ctx.email,
+          event: "login_denied",
+          outcome: "denied",
+          reasonCode: "ip_not_allowlisted",
+          ipAddress: clientIp,
+          userAgent,
+          sessionId,
+          correlationId,
+        })
+        .catch(() => {});
+      res.status(403).json({
+        error: "ip_not_allowlisted",
+        message: `Access blocked: your IP address (${clientIp}) is not on this workspace's allowlist.`,
+      });
+      return;
+    }
+
+    ctx.sessionId = sessionId;
+    ctx.clientIp = clientIp;
+    ctx.userAgent = userAgent;
+    ctx.correlationId = correlationId;
+    req.eraAuth = ctx;
     next();
   } catch (err) {
+    if (isDatabaseUnavailableError(err)) {
+      console.warn("[AI Studio] Database offline during auth sync — returning 503");
+      res.status(503).json({
+        error: "database_unavailable",
+        message:
+          "Database is not connected yet. Provision Cloud SQL from the integrations menu (or set SQL_HOST/DATABASE_URL) to enable live accounts. Preview mode is available at /demo and /admin-demo.",
+      });
+      return;
+    }
     console.error("Database auth sync failed:", err);
     res.status(500).json({
       error: "internal_error",

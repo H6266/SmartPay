@@ -30,7 +30,12 @@ export type EraScope =
   | "team:read"
   | "team:write"
   | "approvals:read"
-  | "approvals:write";
+  | "approvals:write"
+  | "identity:read"
+  | "identity:write"
+  | "identity:review"
+  | "trace:read"
+  | "security:write";
 
 const ALL_SCOPES: EraScope[] = [
   "payments:read",
@@ -56,6 +61,11 @@ const ALL_SCOPES: EraScope[] = [
   "team:write",
   "approvals:read",
   "approvals:write",
+  "identity:read",
+  "identity:write",
+  "identity:review",
+  "trace:read",
+  "security:write",
 ];
 
 export const ROLE_SCOPES: Record<EraRole, EraScope[]> = {
@@ -78,6 +88,9 @@ export const ROLE_SCOPES: Record<EraRole, EraScope[]> = {
     "approvals:read",
     "approvals:write",
     "team:read",
+    "identity:read",
+    "identity:write",
+    "trace:read",
   ],
   operator: [
     "payments:read",
@@ -90,6 +103,7 @@ export const ROLE_SCOPES: Record<EraRole, EraScope[]> = {
     "risk:read",
     "risk:write",
     "approvals:read",
+    "identity:read",
   ],
   developer: [
     "payments:read",
@@ -98,6 +112,8 @@ export const ROLE_SCOPES: Record<EraRole, EraScope[]> = {
     "api_keys:read",
     "api_keys:write",
     "operations:read",
+    "identity:read",
+    "trace:read",
   ],
   auditor: [
     "payments:read",
@@ -110,6 +126,8 @@ export const ROLE_SCOPES: Record<EraRole, EraScope[]> = {
     "team:read",
     "approvals:read",
     "operations:read",
+    "identity:read",
+    "trace:read",
   ],
   viewer: [
     "payments:read",
@@ -117,6 +135,7 @@ export const ROLE_SCOPES: Record<EraRole, EraScope[]> = {
     "transfers:read",
     "settlements:read",
     "reconciliation:read",
+    "identity:read",
   ],
 };
 

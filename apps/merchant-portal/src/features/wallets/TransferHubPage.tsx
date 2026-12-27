@@ -11,11 +11,13 @@ import {
   Trash2,
 } from "lucide-react";
 import { useEffect, useMemo, useState, type FormEvent } from "react";
-import { portalApi, type WalletFxQuote } from "../../api";
+import { ApiError, portalApi, type WalletFxQuote } from "../../api";
+import { StepUpModal } from "../../components/security/StepUpModal";
 import { PageHeader } from "../../components/ui/PageHeader";
 import { maskAmount } from "../../components/wallet/HeaderBalanceWidget";
 import { useWalletBalance } from "../../components/wallet/WalletBalanceContext";
 import { formatMinorUnits } from "../../format";
+import { securityPortalApi } from "../../security-api";
 
 type HubTab = "internal" | "payout" | "fx" | "bulk" | "requests";
 
@@ -94,6 +96,19 @@ export default function TransferHubPage() {
   const [tab, setTab] = useState<HubTab>("internal");
   const [feedback, setFeedback] = useState<{ kind: "success" | "error"; text: string } | null>(null);
   const [copiedToken, setCopiedToken] = useState<string | null>(null);
+  const [pendingStepUp, setPendingStepUp] = useState<{
+    actionType: "wallet_transfer" | "wallet_payout" | "wallet_bulk_transfer" | "wallet_request_pay";
+    actionLabel: string;
+    targetId?: string | null;
+    payRequestPayload?: { id: string; payerWalletId: string };
+  } | null>(null);
+
+  const securityOverviewQuery = useQuery({
+    queryKey: ["security-overview"],
+    queryFn: securityPortalApi.getOverview,
+    retry: false,
+  });
+  const mfaEnabled = securityOverviewQuery.data?.mfaEnabled ?? true;
 
   // Internal wallet-to-wallet state
   const [intSourceId, setIntSourceId] = useState("");
@@ -181,7 +196,7 @@ export default function TransferHubPage() {
   });
 
   const internalMutation = useMutation({
-    mutationFn: () => {
+    mutationFn: (stepUpToken?: string) => {
       const minor = Math.round((Number(intAmount) || 0) * 100);
       if (!intSourceId || !intDest.trim() || minor <= 0) {
         throw new Error("Choose a source wallet, destination wallet number, and positive amount.");
@@ -193,10 +208,12 @@ export default function TransferHubPage() {
           amountMinor: minor,
           memo: intMemo.trim() || undefined,
         },
-        `int_${crypto.randomUUID()}`
+        `int_${crypto.randomUUID()}`,
+        stepUpToken
       );
     },
     onSuccess: async (res) => {
+      setPendingStepUp(null);
       setFeedback({ kind: "success", text: `Instant transfer ${res.transfer.id} completed.` });
       setIntAmount("");
       setIntMemo("");
@@ -204,11 +221,20 @@ export default function TransferHubPage() {
       await queryClient.invalidateQueries({ queryKey: ["wallet-transfers"] });
       await queryClient.invalidateQueries({ queryKey: ["wallet-ledger"] });
     },
-    onError: (err) => setFeedback({ kind: "error", text: err instanceof Error ? err.message : "Transfer failed." }),
+    onError: (err) => {
+      if (err instanceof ApiError && err.code === "step_up_required") {
+        setPendingStepUp({
+          actionType: "wallet_transfer",
+          actionLabel: `Authorize internal transfer to ${intDest.trim() || "recipient"}`,
+        });
+        return;
+      }
+      setFeedback({ kind: "error", text: err instanceof Error ? err.message : "Transfer failed." });
+    },
   });
 
   const payoutMutation = useMutation({
-    mutationFn: () => {
+    mutationFn: (stepUpToken?: string) => {
       const minor = Math.round((Number(payAmount) || 0) * 100);
       if (!paySourceId || !payLabel.trim() || !payAccount.trim() || minor <= 0) {
         throw new Error("Complete recipient name, account/phone number, and amount.");
@@ -227,10 +253,12 @@ export default function TransferHubPage() {
           recurrenceRule: paySchedule === "recurring" ? payRecurrence : null,
           memo: payMemo.trim() || undefined,
         },
-        `pay_${crypto.randomUUID()}`
+        `pay_${crypto.randomUUID()}`,
+        stepUpToken
       );
     },
     onSuccess: async (res) => {
+      setPendingStepUp(null);
       const msg = res.approvalRequestId
         ? `Payout queued for dual-control approval (${res.approvalRequestId}).`
         : `Payout ${res.transfer.id} ${res.transfer.status}.`;
@@ -241,7 +269,17 @@ export default function TransferHubPage() {
       await queryClient.invalidateQueries({ queryKey: ["wallet-transfers"] });
       await queryClient.invalidateQueries({ queryKey: ["wallet-ledger"] });
     },
-    onError: (err) => setFeedback({ kind: "error", text: err instanceof Error ? err.message : "Payout failed." }),
+    onError: (err) => {
+      if (err instanceof ApiError && err.code === "step_up_required") {
+        setPendingStepUp({
+          actionType: "wallet_payout",
+          actionLabel: `Authorize payout to ${payLabel.trim() || "recipient"}`,
+          targetId: payBeneficiaryId || null,
+        });
+        return;
+      }
+      setFeedback({ kind: "error", text: err instanceof Error ? err.message : "Payout failed." });
+    },
   });
 
   const fxConvertMutation = useMutation({
@@ -271,7 +309,7 @@ export default function TransferHubPage() {
   });
 
   const bulkMutation = useMutation({
-    mutationFn: () => {
+    mutationFn: (stepUpToken?: string) => {
       const items = bulkRows
         .filter((r) => r.recipient.trim() && r.accountNumber.trim() && Number(r.amount) > 0)
         .map((r) => ({
@@ -283,9 +321,10 @@ export default function TransferHubPage() {
           memo: r.memo.trim() || undefined,
         }));
       if (items.length === 0) throw new Error("Add at least one valid payout row.");
-      return portalApi.bulkTransferFromWallet({ sourceWalletId: bulkSourceId, items });
+      return portalApi.bulkTransferFromWallet({ sourceWalletId: bulkSourceId, items }, stepUpToken);
     },
     onSuccess: async (res) => {
+      setPendingStepUp(null);
       const ok = res.results.filter((r) => r.status !== "failed").length;
       setFeedback({
         kind: "success",
@@ -295,7 +334,16 @@ export default function TransferHubPage() {
       await queryClient.invalidateQueries({ queryKey: ["wallet-transfers"] });
       await queryClient.invalidateQueries({ queryKey: ["wallet-ledger"] });
     },
-    onError: (err) => setFeedback({ kind: "error", text: err instanceof Error ? err.message : "Bulk transfer failed." }),
+    onError: (err) => {
+      if (err instanceof ApiError && err.code === "step_up_required") {
+        setPendingStepUp({
+          actionType: "wallet_bulk_transfer",
+          actionLabel: `Authorize bulk batch payout (${bulkRows.length} rows)`,
+        });
+        return;
+      }
+      setFeedback({ kind: "error", text: err instanceof Error ? err.message : "Bulk transfer failed." });
+    },
   });
 
   const createReqMutation = useMutation({
@@ -322,15 +370,26 @@ export default function TransferHubPage() {
   });
 
   const payReqMutation = useMutation({
-    mutationFn: ({ id, payerWalletId }: { id: string; payerWalletId: string }) =>
-      portalApi.payWalletRequest(id, payerWalletId),
+    mutationFn: ({ id, payerWalletId, stepUpToken }: { id: string; payerWalletId: string; stepUpToken?: string }) =>
+      portalApi.payWalletRequest(id, payerWalletId, stepUpToken),
     onSuccess: async () => {
+      setPendingStepUp(null);
       setFeedback({ kind: "success", text: "Payment request settled instantly via internal wallet ledger." });
       await refetchWallets();
       await queryClient.invalidateQueries({ queryKey: ["wallet-requests"] });
       await queryClient.invalidateQueries({ queryKey: ["wallet-transfers"] });
     },
-    onError: (err) => setFeedback({ kind: "error", text: err instanceof Error ? err.message : "Could not pay request." }),
+    onError: (err, variables) => {
+      if (err instanceof ApiError && err.code === "step_up_required") {
+        setPendingStepUp({
+          actionType: "wallet_request_pay",
+          actionLabel: "Authorize payment request settlement",
+          payRequestPayload: { id: variables.id, payerWalletId: variables.payerWalletId },
+        });
+        return;
+      }
+      setFeedback({ kind: "error", text: err instanceof Error ? err.message : "Could not pay request." });
+    },
   });
 
   const bulkTotal = useMemo(
@@ -420,7 +479,7 @@ export default function TransferHubPage() {
       {/* Tab 1: Internal Wallet-to-Wallet */}
       {tab === "internal" && (
         <form
-          onSubmit={(e) => submitForm(e, () => internalMutation.mutate())}
+          onSubmit={(e) => submitForm(e, () => internalMutation.mutate(undefined))}
           className="rounded-[6px] border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900"
         >
           <h2 className="text-[14px] font-semibold text-[#0B1220] dark:text-slate-100">
@@ -502,7 +561,7 @@ export default function TransferHubPage() {
       {/* Tab 2: Bank & Mobile Money Payouts (Instant / Scheduled / Recurring) */}
       {tab === "payout" && (
         <form
-          onSubmit={(e) => submitForm(e, () => payoutMutation.mutate())}
+          onSubmit={(e) => submitForm(e, () => payoutMutation.mutate(undefined))}
           className="rounded-[6px] border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900"
         >
           <h2 className="text-[14px] font-semibold text-[#0B1220] dark:text-slate-100">
@@ -534,11 +593,19 @@ export default function TransferHubPage() {
                 className="mt-1 h-9 w-full rounded-[5px] border border-slate-200 bg-white px-2.5 text-[13px] dark:border-slate-700 dark:bg-slate-950"
               >
                 <option value="">Enter manually…</option>
-                {(beneficiariesQuery.data ?? []).map((b) => (
-                  <option key={b.id} value={b.id}>
-                    {b.label} · {b.provider} ({b.accountNumber})
-                  </option>
-                ))}
+                {(beneficiariesQuery.data ?? []).map((b) => {
+                  const statusLabel =
+                    b.trustStatus === "blocked"
+                      ? " [BLOCKED]"
+                      : b.trustStatus === "trusted" || b.verified
+                        ? " [Trusted]"
+                        : " [Cooling off]";
+                  return (
+                    <option key={b.id} value={b.id}>
+                      {b.label} · {b.provider} ({b.accountNumber}){statusLabel}
+                    </option>
+                  );
+                })}
               </select>
             </label>
             <label className="block text-[12px] font-medium text-slate-700 dark:text-slate-300">
@@ -651,10 +718,32 @@ export default function TransferHubPage() {
               </label>
             )}
           </div>
+          {(() => {
+            const selectedBen = (beneficiariesQuery.data ?? []).find((b) => b.id === payBeneficiaryId);
+            if (!selectedBen) return null;
+            if (selectedBen.trustStatus === "blocked") {
+              return (
+                <div className="mt-4 rounded-[5px] border border-rose-200 bg-rose-50 px-3 py-2 text-[12px] text-rose-800 dark:border-rose-900/60 dark:bg-rose-950/30 dark:text-rose-200">
+                  This beneficiary is <strong>blocked</strong> by workspace policy. Payouts to it are disabled until an admin restores it in Saved Beneficiaries.
+                </div>
+              );
+            }
+            if (selectedBen.trustStatus !== "trusted" && !selectedBen.verified) {
+              return (
+                <div className="mt-4 rounded-[5px] border border-amber-200 bg-amber-50 px-3 py-2 text-[12px] text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/30 dark:text-amber-200">
+                  This beneficiary is in <strong>cooling-off protection</strong>. High-value payouts will prompt for step-up verification until it is trusted or the cooling-off period expires.
+                </div>
+              );
+            }
+            return null;
+          })()}
           <div className="mt-4 flex justify-end">
             <button
               type="submit"
-              disabled={payoutMutation.isPending}
+              disabled={
+                payoutMutation.isPending ||
+                (beneficiariesQuery.data ?? []).find((b) => b.id === payBeneficiaryId)?.trustStatus === "blocked"
+              }
               className="h-9 rounded-[5px] bg-[#059669] px-5 text-[12px] font-semibold text-white hover:bg-[#047857] disabled:opacity-60"
             >
               {payoutMutation.isPending ? "Submitting…" : paySchedule === "instant" ? "Send payout" : "Schedule payout"}
@@ -763,7 +852,7 @@ export default function TransferHubPage() {
       {/* Tab 4: Bulk Transfers */}
       {tab === "bulk" && (
         <form
-          onSubmit={(e) => submitForm(e, () => bulkMutation.mutate())}
+          onSubmit={(e) => submitForm(e, () => bulkMutation.mutate(undefined))}
           className="rounded-[6px] border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900"
         >
           <div className="flex flex-wrap items-center justify-between gap-3">
@@ -1051,6 +1140,33 @@ export default function TransferHubPage() {
           </table>
         </div>
       </section>
+
+      <StepUpModal
+        open={Boolean(pendingStepUp)}
+        actionType={pendingStepUp?.actionType ?? "wallet_payout"}
+        actionLabel={pendingStepUp?.actionLabel ?? "Authorize transfer"}
+        targetId={pendingStepUp?.targetId}
+        mfaEnabled={mfaEnabled}
+        onClose={() => setPendingStepUp(null)}
+        onVerified={(proofToken) => {
+          const action = pendingStepUp;
+          setPendingStepUp(null);
+          if (!action) return;
+          if (action.actionType === "wallet_transfer") {
+            internalMutation.mutate(proofToken);
+          } else if (action.actionType === "wallet_payout") {
+            payoutMutation.mutate(proofToken);
+          } else if (action.actionType === "wallet_bulk_transfer") {
+            bulkMutation.mutate(proofToken);
+          } else if (action.actionType === "wallet_request_pay" && action.payRequestPayload) {
+            payReqMutation.mutate({
+              id: action.payRequestPayload.id,
+              payerWalletId: action.payRequestPayload.payerWalletId,
+              stepUpToken: proofToken,
+            });
+          }
+        }}
+      />
     </div>
   );
 }

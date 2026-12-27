@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import { and, desc, eq } from "drizzle-orm";
 import { Router, type NextFunction, type Response } from "express";
 import { z, ZodError } from "zod";
-import { db } from "../db/index.ts";
+import { db, isDatabaseUnavailableError } from "../db/index.ts";
 import {
   walletBeneficiaries,
   walletFxConversions,
@@ -14,6 +14,12 @@ import {
   walletTransfers,
 } from "../db/schema.ts";
 import { EraHttpError } from "../lib/atomic-ledger.ts";
+import { appendAuditEvent } from "../lib/audit-chain.ts";
+import {
+  evaluateTransferDefenseInDepth,
+  requireAndConsumeStepUpProof,
+  userHasVerifiedMfa,
+} from "../lib/transfer-guard.ts";
 import {
   getRailCatalogWithStatus,
   quoteFxConversion,
@@ -29,6 +35,7 @@ import {
   payoutFromWalletAtomically,
   payWalletRequestAtomically,
   rechargeWalletAtomically,
+  releaseWalletHoldAtomically,
   serializeTransfer,
   serializeWallet,
   transferInternalWalletAtomically,
@@ -49,6 +56,15 @@ function handleError(res: Response, err: unknown): void {
     res.status(400).json({
       error: "validation_error",
       message: err.issues[0]?.message ?? "Request validation failed.",
+    });
+    return;
+  }
+  if (isDatabaseUnavailableError(err)) {
+    console.warn("[AI Studio] Database offline — returning 503");
+    res.status(503).json({
+      error: "database_unavailable",
+      message:
+        "Database is not connected yet. Provision Cloud SQL from the integrations menu to enable live wallets.",
     });
     return;
   }
@@ -128,13 +144,47 @@ walletApiRouter.patch(
   requireScope("policies:write"),
   wrap(async (req, res) => {
     const ctx = req.eraAuth!;
-    const body = z.object({ status: z.enum(["active", "frozen"]) }).parse(req.body);
+    const walletId = String(req.params.id);
+    const body = z
+      .object({ status: z.enum(["active", "frozen"]), stepUpToken: z.string().trim().optional() })
+      .parse(req.body);
+
+    if (body.status === "active" && (await userHasVerifiedMfa(ctx.userId))) {
+      const token =
+        typeof req.headers["x-step-up-token"] === "string"
+          ? req.headers["x-step-up-token"]
+          : body.stepUpToken;
+      await requireAndConsumeStepUpProof({
+        userId: ctx.userId,
+        merchantId: ctx.selectedMerchantId,
+        actionType: "wallet_unfreeze",
+        targetId: walletId,
+        token,
+      });
+    }
+
     const [updated] = await db
       .update(wallets)
       .set({ status: body.status, updatedAt: new Date() })
-      .where(and(eq(wallets.id, String(req.params.id)), eq(wallets.merchantId, ctx.selectedMerchantId)))
+      .where(and(eq(wallets.id, walletId), eq(wallets.merchantId, ctx.selectedMerchantId)))
       .returning();
     if (!updated) throw new EraHttpError(404, "wallet_not_found", "Wallet not found.");
+
+    await appendAuditEvent({
+      merchantId: ctx.selectedMerchantId,
+      correlationId: ctx.correlationId,
+      actorUid: ctx.firebaseUid,
+      actorEmail: ctx.email,
+      actorRole: ctx.selectedRole,
+      actorIp: ctx.clientIp,
+      userAgent: ctx.userAgent,
+      sessionId: ctx.sessionId,
+      action: body.status === "frozen" ? "wallet.frozen" : "wallet.unfrozen",
+      resourceType: "wallet",
+      resourceId: walletId,
+      summary: `${body.status === "frozen" ? "Froze" : "Unfroze"} wallet ${updated.walletNumber} (${updated.currency}).`,
+    });
+
     res.json({ wallet: serializeWallet(updated) });
   })
 );
@@ -250,6 +300,23 @@ walletApiRouter.get(
   })
 );
 
+/* Release Active Reserve Hold on Wallet */
+walletApiRouter.post(
+  "/api/wallets/holds/:id/release",
+  requireFirebaseAuth,
+  requireScope("transfers:write"),
+  wrap(async (req, res) => {
+    const ctx = req.eraAuth!;
+    const result = await releaseWalletHoldAtomically({
+      merchantId: ctx.selectedMerchantId,
+      holdId: String(req.params.id),
+      actorUid: ctx.firebaseUid,
+      actorEmail: ctx.email,
+    });
+    res.json(result);
+  })
+);
+
 /* Recharge Wallet (All Payment Families Except Internal Wallet) */
 walletApiRouter.post(
   "/api/wallets/:id/recharge",
@@ -336,6 +403,38 @@ walletApiRouter.get(
   })
 );
 
+/* Cancel a Scheduled Wallet Transfer */
+walletApiRouter.post(
+  "/api/wallets/transfers/:id/cancel",
+  requireFirebaseAuth,
+  requireScope("transfers:write"),
+  wrap(async (req, res) => {
+    const ctx = req.eraAuth!;
+    const transferId = String(req.params.id);
+    const [existing] = await db
+      .select()
+      .from(walletTransfers)
+      .where(
+        and(eq(walletTransfers.id, transferId), eq(walletTransfers.merchantId, ctx.selectedMerchantId))
+      )
+      .limit(1);
+    if (!existing) throw new EraHttpError(404, "transfer_not_found", "Transfer not found.");
+    if (existing.status !== "scheduled") {
+      throw new EraHttpError(
+        409,
+        "invalid_state",
+        `Only scheduled transfers can be cancelled (current status: ${existing.status}).`
+      );
+    }
+    const [updated] = await db
+      .update(walletTransfers)
+      .set({ status: "cancelled" })
+      .where(eq(walletTransfers.id, existing.id))
+      .returning();
+    res.json({ transfer: serializeTransfer(updated) });
+  })
+);
+
 /* Instant Internal Wallet-to-Wallet Transfer */
 walletApiRouter.post(
   "/api/wallets/transfers/internal",
@@ -349,8 +448,29 @@ walletApiRouter.post(
         destinationWallet: z.string().trim().min(1),
         amountMinor: z.number().int().positive().max(1_000_000_000),
         memo: z.string().trim().max(240).optional(),
+        stepUpToken: z.string().trim().optional(),
       })
       .parse(req.body);
+
+    const [srcWallet] = await db
+      .select({ currency: wallets.currency })
+      .from(wallets)
+      .where(and(eq(wallets.id, body.sourceWalletId), eq(wallets.merchantId, ctx.selectedMerchantId)))
+      .limit(1);
+
+    const guard = await evaluateTransferDefenseInDepth({
+      merchantId: ctx.selectedMerchantId,
+      userId: ctx.userId,
+      amountMinor: body.amountMinor,
+      currency: srcWallet?.currency ?? "USD",
+      paymentMethod: "smartpay_wallet",
+      actorEmail: ctx.email,
+      stepUpToken:
+        typeof req.headers["x-step-up-token"] === "string"
+          ? req.headers["x-step-up-token"]
+          : body.stepUpToken,
+      actionType: "wallet_transfer",
+    });
 
     const outcome = await transferInternalWalletAtomically({
       merchantId: ctx.selectedMerchantId,
@@ -362,6 +482,22 @@ walletApiRouter.post(
       actorUid: ctx.firebaseUid,
       actorEmail: ctx.email,
     });
+
+    await appendAuditEvent({
+      merchantId: ctx.selectedMerchantId,
+      correlationId: ctx.correlationId,
+      actorUid: ctx.firebaseUid,
+      actorEmail: ctx.email,
+      actorRole: ctx.selectedRole,
+      actorIp: ctx.clientIp,
+      userAgent: ctx.userAgent,
+      sessionId: ctx.sessionId,
+      action: "wallet_transfer.internal_completed",
+      resourceType: "wallet_transfer",
+      resourceId: (outcome.body.transfer as { id?: string } | undefined)?.id ?? body.sourceWalletId,
+      summary: `Internal transfer of ${body.amountMinor} ${srcWallet?.currency ?? ""} (KYC tier: ${guard.tier}, risk: ${guard.fraudScore}/100).`,
+    });
+
     res.status(outcome.statusCode).json(outcome.body);
   })
 );
@@ -386,8 +522,30 @@ walletApiRouter.post(
         scheduledFor: z.string().trim().optional().nullable(),
         recurrenceRule: z.enum(["daily", "weekly", "biweekly", "monthly"]).optional().nullable(),
         memo: z.string().trim().max(240).optional(),
+        stepUpToken: z.string().trim().optional(),
       })
       .parse(req.body);
+
+    const [srcWallet] = await db
+      .select({ currency: wallets.currency })
+      .from(wallets)
+      .where(and(eq(wallets.id, body.sourceWalletId), eq(wallets.merchantId, ctx.selectedMerchantId)))
+      .limit(1);
+
+    const guard = await evaluateTransferDefenseInDepth({
+      merchantId: ctx.selectedMerchantId,
+      userId: ctx.userId,
+      amountMinor: body.amountMinor,
+      currency: srcWallet?.currency ?? "USD",
+      paymentMethod: body.destinationRail,
+      actorEmail: ctx.email,
+      beneficiaryId: body.beneficiaryId,
+      stepUpToken:
+        typeof req.headers["x-step-up-token"] === "string"
+          ? req.headers["x-step-up-token"]
+          : body.stepUpToken,
+      actionType: "wallet_payout",
+    });
 
     const outcome = await payoutFromWalletAtomically({
       merchantId: ctx.selectedMerchantId,
@@ -406,6 +564,25 @@ walletApiRouter.post(
       actorUid: ctx.firebaseUid,
       actorEmail: ctx.email,
     });
+
+    await appendAuditEvent({
+      merchantId: ctx.selectedMerchantId,
+      correlationId: ctx.correlationId,
+      actorUid: ctx.firebaseUid,
+      actorEmail: ctx.email,
+      actorRole: ctx.selectedRole,
+      actorIp: ctx.clientIp,
+      userAgent: ctx.userAgent,
+      sessionId: ctx.sessionId,
+      action:
+        outcome.statusCode === 202
+          ? "wallet_payout.queued_for_approval"
+          : "wallet_payout.initiated",
+      resourceType: "wallet_transfer",
+      resourceId: (outcome.body.transfer as { id?: string } | undefined)?.id ?? body.sourceWalletId,
+      summary: `Payout ${body.amountMinor} ${srcWallet?.currency ?? ""} to ${body.destinationLabel} (tier: ${guard.tier}, risk: ${guard.fraudScore}/100${guard.coolingOffOverrideUsed ? ", cooling-off override verified" : ""}).`,
+    });
+
     res.status(outcome.statusCode).json(outcome.body);
   })
 );
@@ -420,6 +597,7 @@ walletApiRouter.post(
     const body = z
       .object({
         sourceWalletId: z.string().trim().min(1),
+        stepUpToken: z.string().trim().optional(),
         items: z
           .array(
             z.object({
@@ -435,6 +613,29 @@ walletApiRouter.post(
           .max(25),
       })
       .parse(req.body);
+
+    const [srcWallet] = await db
+      .select({ currency: wallets.currency })
+      .from(wallets)
+      .where(and(eq(wallets.id, body.sourceWalletId), eq(wallets.merchantId, ctx.selectedMerchantId)))
+      .limit(1);
+
+    const totalBatchMinor = body.items.reduce((sum, item) => sum + item.amountMinor, 0);
+    const guard = await evaluateTransferDefenseInDepth({
+      merchantId: ctx.selectedMerchantId,
+      userId: ctx.userId,
+      amountMinor: totalBatchMinor,
+      currency: srcWallet?.currency ?? "USD",
+      paymentMethod: body.items.some((i) => i.destinationRail !== "smartpay_wallet")
+        ? "bank_transfer"
+        : "smartpay_wallet",
+      actorEmail: ctx.email,
+      stepUpToken:
+        typeof req.headers["x-step-up-token"] === "string"
+          ? req.headers["x-step-up-token"]
+          : body.stepUpToken,
+      actionType: "wallet_bulk_transfer",
+    });
 
     const batchId = `blk_${crypto.randomUUID().replace(/-/g, "").slice(0, 12)}`;
     const results: Array<{ recipient: string; status: string; transferId?: string; error?: string }> = [];
@@ -480,6 +681,22 @@ walletApiRouter.post(
         });
       }
     }
+
+    const okCount = results.filter((r) => r.status !== "failed").length;
+    await appendAuditEvent({
+      merchantId: ctx.selectedMerchantId,
+      correlationId: ctx.correlationId,
+      actorUid: ctx.firebaseUid,
+      actorEmail: ctx.email,
+      actorRole: ctx.selectedRole,
+      actorIp: ctx.clientIp,
+      userAgent: ctx.userAgent,
+      sessionId: ctx.sessionId,
+      action: "wallet_transfer.bulk_executed",
+      resourceType: "wallet_bulk_batch",
+      resourceId: batchId,
+      summary: `Executed bulk batch ${batchId} (${okCount}/${results.length} succeeded, total ${totalBatchMinor} ${srcWallet?.currency ?? ""}, tier: ${guard.tier}, risk: ${guard.fraudScore}/100).`,
+    });
 
     res.status(201).json({ bulkBatchId: batchId, results });
   })
@@ -597,6 +814,9 @@ walletApiRouter.get(
         routingCode: b.routingCode,
         country: b.country,
         verified: b.verified,
+        trustStatus: b.trustStatus,
+        trustedAt: b.trustedAt?.toISOString() ?? null,
+        addedByEmail: b.addedByEmail,
         createdAt: b.createdAt.toISOString(),
       })),
     });
@@ -633,9 +853,27 @@ walletApiRouter.post(
         accountNumber: body.accountNumber,
         routingCode: body.routingCode ?? null,
         country: body.country.toUpperCase(),
-        verified: true,
+        verified: false,
+        trustStatus: "cooling_off",
+        addedByUid: ctx.firebaseUid,
+        addedByEmail: ctx.email,
       })
       .returning();
+
+    await appendAuditEvent({
+      merchantId: ctx.selectedMerchantId,
+      correlationId: ctx.correlationId,
+      actorUid: ctx.firebaseUid,
+      actorEmail: ctx.email,
+      actorRole: ctx.selectedRole,
+      actorIp: ctx.clientIp,
+      userAgent: ctx.userAgent,
+      sessionId: ctx.sessionId,
+      action: "beneficiary.added_cooling_off",
+      resourceType: "beneficiary",
+      resourceId: created.id,
+      summary: `Added beneficiary "${created.label}" (${created.provider}, ${created.currency}) in cooling-off protection.`,
+    });
 
     res.status(201).json({
       beneficiary: {
@@ -648,7 +886,112 @@ walletApiRouter.post(
         routingCode: created.routingCode,
         country: created.country,
         verified: created.verified,
+        trustStatus: created.trustStatus,
         createdAt: created.createdAt.toISOString(),
+      },
+    });
+  })
+);
+
+walletApiRouter.patch(
+  "/api/wallets/beneficiaries/:id/trust",
+  requireFirebaseAuth,
+  requireScope("transfers:write"),
+  wrap(async (req, res) => {
+    const ctx = req.eraAuth!;
+    const beneficiaryId = String(req.params.id);
+    const body = z
+      .object({
+        trustStatus: z.enum(["trusted", "cooling_off", "blocked"]),
+        stepUpToken: z.string().trim().optional(),
+      })
+      .parse(req.body);
+
+    const [existing] = await db
+      .select()
+      .from(walletBeneficiaries)
+      .where(
+        and(
+          eq(walletBeneficiaries.id, beneficiaryId),
+          eq(walletBeneficiaries.merchantId, ctx.selectedMerchantId)
+        )
+      )
+      .limit(1);
+    if (!existing) {
+      throw new EraHttpError(404, "beneficiary_not_found", "Beneficiary not found.");
+    }
+
+    // Promoting a beneficiary to trusted removes cooling-off friction, so require policies:write and step-up if MFA is enabled.
+    if (body.trustStatus === "trusted") {
+      if (!ctx.scopes.includes("policies:write")) {
+        throw new EraHttpError(
+          403,
+          "insufficient_scope",
+          "Only admins or owners can mark a beneficiary as trusted."
+        );
+      }
+      if (await userHasVerifiedMfa(ctx.userId)) {
+        const token =
+          typeof req.headers["x-step-up-token"] === "string"
+            ? req.headers["x-step-up-token"]
+            : body.stepUpToken;
+        await requireAndConsumeStepUpProof({
+          userId: ctx.userId,
+          merchantId: ctx.selectedMerchantId,
+          actionType: "beneficiary_trust",
+          targetId: beneficiaryId,
+          token,
+        });
+      }
+    }
+
+    const [updated] = await db
+      .update(walletBeneficiaries)
+      .set({
+        trustStatus: body.trustStatus,
+        verified: body.trustStatus === "trusted",
+        trustedAt: body.trustStatus === "trusted" ? new Date() : null,
+      })
+      .where(
+        and(
+          eq(walletBeneficiaries.id, beneficiaryId),
+          eq(walletBeneficiaries.merchantId, ctx.selectedMerchantId)
+        )
+      )
+      .returning();
+
+    await appendAuditEvent({
+      merchantId: ctx.selectedMerchantId,
+      correlationId: ctx.correlationId,
+      actorUid: ctx.firebaseUid,
+      actorEmail: ctx.email,
+      actorRole: ctx.selectedRole,
+      actorIp: ctx.clientIp,
+      userAgent: ctx.userAgent,
+      sessionId: ctx.sessionId,
+      action: `beneficiary.${body.trustStatus}`,
+      resourceType: "beneficiary",
+      resourceId: updated.id,
+      summary: `Changed beneficiary "${updated.label}" trust status from ${existing.trustStatus} to ${updated.trustStatus}.`,
+      beforeState: { trustStatus: existing.trustStatus, verified: existing.verified },
+      afterState: { trustStatus: updated.trustStatus, verified: updated.verified },
+    });
+
+    res.json({
+      beneficiary: {
+        id: updated.id,
+        label: updated.label,
+        beneficiaryType: updated.beneficiaryType,
+        currency: updated.currency,
+        provider: updated.provider,
+        accountNumber: updated.accountNumber,
+        routingCode: updated.routingCode,
+        country: updated.country,
+        verified: updated.verified,
+        trustStatus: updated.trustStatus,
+        trustedAt: updated.trustedAt?.toISOString() ?? null,
+        addedByEmail: updated.addedByEmail,
+        createdAt: updated.createdAt.toISOString(),
       },
     });
   })
@@ -660,14 +1003,32 @@ walletApiRouter.delete(
   requireScope("transfers:write"),
   wrap(async (req, res) => {
     const ctx = req.eraAuth!;
-    await db
+    const beneficiaryId = String(req.params.id);
+    const [deleted] = await db
       .delete(walletBeneficiaries)
       .where(
         and(
-          eq(walletBeneficiaries.id, String(req.params.id)),
+          eq(walletBeneficiaries.id, beneficiaryId),
           eq(walletBeneficiaries.merchantId, ctx.selectedMerchantId)
         )
-      );
+      )
+      .returning();
+    if (deleted) {
+      await appendAuditEvent({
+        merchantId: ctx.selectedMerchantId,
+        correlationId: ctx.correlationId,
+        actorUid: ctx.firebaseUid,
+        actorEmail: ctx.email,
+        actorRole: ctx.selectedRole,
+        actorIp: ctx.clientIp,
+        userAgent: ctx.userAgent,
+        sessionId: ctx.sessionId,
+        action: "beneficiary.deleted",
+        resourceType: "beneficiary",
+        resourceId: deleted.id,
+        summary: `Removed saved beneficiary "${deleted.label}" (${deleted.provider}).`,
+      });
+    }
     res.status(204).end();
   })
 );
@@ -770,14 +1131,65 @@ walletApiRouter.post(
   requireScope("transfers:write"),
   wrap(async (req, res) => {
     const ctx = req.eraAuth!;
-    const body = z.object({ payerWalletId: z.string().trim().min(1) }).parse(req.body);
+    const requestId = String(req.params.id);
+    const body = z
+      .object({
+        payerWalletId: z.string().trim().min(1),
+        stepUpToken: z.string().trim().optional(),
+      })
+      .parse(req.body);
+
+    const [paymentReq] = await db
+      .select()
+      .from(walletPaymentRequests)
+      .where(
+        and(
+          eq(walletPaymentRequests.id, requestId),
+          eq(walletPaymentRequests.merchantId, ctx.selectedMerchantId)
+        )
+      )
+      .limit(1);
+    if (!paymentReq) {
+      throw new EraHttpError(404, "request_not_found", "Payment request not found.");
+    }
+
+    const guard = await evaluateTransferDefenseInDepth({
+      merchantId: ctx.selectedMerchantId,
+      userId: ctx.userId,
+      amountMinor: Number(paymentReq.amountMinor),
+      currency: paymentReq.currency,
+      paymentMethod: "smartpay_wallet",
+      actorEmail: ctx.email,
+      stepUpToken:
+        typeof req.headers["x-step-up-token"] === "string"
+          ? req.headers["x-step-up-token"]
+          : body.stepUpToken,
+      actionType: "wallet_request_pay",
+    });
+
     const result = await payWalletRequestAtomically({
       merchantId: ctx.selectedMerchantId,
-      requestId: String(req.params.id),
+      requestId,
       payerWalletId: body.payerWalletId,
       actorUid: ctx.firebaseUid,
       actorEmail: ctx.email,
     });
+
+    await appendAuditEvent({
+      merchantId: ctx.selectedMerchantId,
+      correlationId: ctx.correlationId,
+      actorUid: ctx.firebaseUid,
+      actorEmail: ctx.email,
+      actorRole: ctx.selectedRole,
+      actorIp: ctx.clientIp,
+      userAgent: ctx.userAgent,
+      sessionId: ctx.sessionId,
+      action: "wallet_request.paid",
+      resourceType: "wallet_payment_request",
+      resourceId: requestId,
+      summary: `Settled payment request "${paymentReq.title}" (${paymentReq.amountMinor} ${paymentReq.currency}, tier: ${guard.tier}, risk: ${guard.fraudScore}/100).`,
+    });
+
     res.json(result);
   })
 );
