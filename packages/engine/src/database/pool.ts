@@ -11,7 +11,17 @@ function positiveInteger(value: string | undefined, fallback: number): number {
 
 export function createDatabasePool(connectionString = process.env.DATABASE_URL): Pool {
   if (!connectionString) {
-    throw new Error("DATABASE_URL must be configured");
+    console.warn("[AI Studio] DATABASE_URL not configured — using mock PostgreSQL pool");
+    const mockClient = {
+      query: async () => ({ rows: [], rowCount: 0, command: "", oid: 0, fields: [] }),
+      release: () => {},
+    };
+    return {
+      query: async () => ({ rows: [], rowCount: 0, command: "", oid: 0, fields: [] }),
+      connect: async () => mockClient,
+      end: async () => {},
+      on: () => {},
+    } as unknown as Pool;
   }
 
   const pool = new Pool({

@@ -20,7 +20,7 @@ export function EmptyState({ title, description }: { title: string; description:
   );
 }
 
-export function ErrorState({ title = "ERA could not load this information", message }: { title?: string; message: string }) {
+export function ErrorState({ title = "SmartPay could not load this information", message }: { title?: string; message: string }) {
   return (
     <div className="era-state era-state-error" role="alert">
       <span className="era-state-icon"><AlertCircle size={20} aria-hidden="true" /></span>

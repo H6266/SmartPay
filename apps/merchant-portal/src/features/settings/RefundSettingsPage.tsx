@@ -101,7 +101,7 @@ export default function RefundSettingsPage() {
         <h1>Refund settings</h1>
         <div className="notice notice-info" role="status">
           <div className="notice-icon"><ShieldCheck size={17} /></div>
-          <div><strong>Your role cannot read refund policy</strong><p>Ask a merchant administrator to review policy permissions. ERA still enforces policy values on every refund.</p></div>
+          <div><strong>Your role cannot read refund policy</strong><p>Ask a merchant administrator to review policy permissions. SmartPay still enforces policy values on every refund.</p></div>
         </div>
       </div>
     );
@@ -109,10 +109,10 @@ export default function RefundSettingsPage() {
 
   return (
     <div className="page-wrap">
-      <PageHeader eyebrow="SETTINGS" title="Refund settings" description="Configure the merchant policy enforced by ERA at refund time." />
+      <PageHeader eyebrow="SETTINGS" title="Refund settings" description="Configure the merchant policy enforced by SmartPay at refund time." />
       <div className="notice notice-info refund-note">
         <div className="notice-icon"><ShieldCheck size={17} /></div>
-        <div><strong>ERA remains the source of truth</strong><p>The portal does not bypass provider or ledger safeguards. Leave the absolute cap blank if no additional minor-unit maximum is required.</p></div>
+        <div><strong>SmartPay remains the source of truth</strong><p>The portal does not bypass provider or ledger safeguards. Leave the absolute cap blank if no additional minor-unit maximum is required.</p></div>
       </div>
       {policyQuery.isPending && <div className="table-state">Loading refund policy…</div>}
       {policyQuery.isError && !missingPolicy && <div className="notice notice-error" role="alert">{policyQuery.error.message}</div>}
@@ -146,7 +146,7 @@ export default function RefundSettingsPage() {
             </label>
           </div>
           <label className="scope-option policy-toggle">
-            <span><strong>Partial refund rule</strong><small>Choose whether ERA should accept partial refund requests.</small></span>
+            <span><strong>Partial refund rule</strong><small>Choose whether SmartPay should accept partial refund requests.</small></span>
             <select required aria-label="Partial refund rule" {...register("allowPartialRefunds", { required: "Choose whether partial refunds are allowed." })}>
               <option value="">Choose allow or disallow</option>
               <option value="true">Allow partial refunds</option>
@@ -157,7 +157,7 @@ export default function RefundSettingsPage() {
           {saveMutation.isSuccess && <div className="notice notice-success" role="status">Refund policy saved.</div>}
           {policy && <div className="page-note">Current policy created {formatDate(policy.createdAt)} · updated {formatDate(policy.updatedAt)}</div>}
           <div className="form-actions">
-            <span>Changing policy affects future ERA refund validations.</span>
+            <span>Changing policy affects future SmartPay refund validations.</span>
             {canWrite
               ? <button className="button button-primary" type="submit" disabled={!isDirty && Boolean(policy) || saveMutation.isPending}>{saveMutation.isPending ? "Saving…" : policy ? "Save policy" : "Create policy"}</button>
               : <span className="scope-count">Read-only for this role</span>}

@@ -29,9 +29,9 @@ export default function BusinessCapabilityPage({
       <section className="capability-status" role="status">
         <div className="capability-status-icon"><Icon size={20} /></div>
         <div>
-          <span>ERA product module</span>
+          <span>SmartPay product module</span>
           <strong>Backend capability not yet operational</strong>
-          <p>This workspace is prepared for the domain, but ERA does not expose an authorized live workflow for these actions yet.</p>
+          <p>This workspace is prepared for the domain, but SmartPay does not expose an authorized live workflow for these actions yet.</p>
         </div>
         <span className="capability-status-badge"><Clock3 size={12} /> Coming online</span>
       </section>
@@ -51,7 +51,7 @@ export default function BusinessCapabilityPage({
 
       {related && related.length > 0 && (
         <section className="capability-related">
-          <div className="card-heading"><div><h2>Available operational areas</h2><p>Use only connected ERA workflows.</p></div></div>
+          <div className="card-heading"><div><h2>Available operational areas</h2><p>Use only connected SmartPay workflows.</p></div></div>
           <div className="capability-related-links">
             {related.map((item) => (
               <Link key={item.to} to={item.to}>

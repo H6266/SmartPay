@@ -72,14 +72,14 @@ export default function TransactionsPage() {
       </form>
 
       <section className="data-card">
-        <div className="data-card-heading"><div><h2>Payment records</h2><p>Amounts are shown in the currency’s minor units as stored by ERA.</p></div><span className="count-badge">{pagination?.total ?? 0} records</span></div>
+        <div className="data-card-heading"><div><h2>Payment records</h2><p>Amounts are shown in the currency’s minor units as stored by SmartPay.</p></div><span className="count-badge">{pagination?.total ?? 0} records</span></div>
         {transactionsQuery.isPending && <div className="table-state">Loading transactions…</div>}
         {transactionsQuery.isError && <div className="table-state table-error" role="alert">{transactionsQuery.error.message}</div>}
         {transactionsQuery.data && transactionsQuery.data.transactions.length === 0 && <div className="table-state">No transactions match these filters.</div>}
         {transactionsQuery.data && transactionsQuery.data.transactions.length > 0 && (
           <div className="responsive-table-wrap">
             <table className="data-table transaction-table">
-              <thead><tr><th>ERA reference</th><th>Status</th><th>Amount</th><th>Method / provider</th><th>Created</th></tr></thead>
+              <thead><tr><th>SmartPay reference</th><th>Status</th><th>Amount</th><th>Method / provider</th><th>Created</th></tr></thead>
               <tbody>{transactionsQuery.data.transactions.map((transaction) => (
                 <tr key={transaction.id}>
                   <td><Link className="transaction-reference" to={`/transactions/${encodeURIComponent(transaction.id)}`}>{transaction.id}</Link><small>{transaction.providerReference ? `Provider ref: ${transaction.providerReference}` : "Provider reference unavailable"}</small></td>
@@ -102,7 +102,7 @@ export default function TransactionsPage() {
           </div>
         )}
       </section>
-      <div className="page-note">Transaction activity history and fee breakdowns are not yet available through the ERA API.</div>
+      <div className="page-note">Transaction activity history and fee breakdowns are not yet available through the SmartPay API.</div>
     </div>
   );
 }

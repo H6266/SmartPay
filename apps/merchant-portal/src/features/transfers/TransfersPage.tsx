@@ -61,7 +61,7 @@ export default function TransfersPage() {
       />
       <div className="notice notice-info refund-note">
         <div className="notice-icon"><ArrowLeftRight size={17} /></div>
-        <div><strong>Authoritative transfer status only</strong><p>ERA creates and verifies transfer records; external payout confirmation must not be inferred from a pending or authorized status.</p></div>
+        <div><strong>Authoritative transfer status only</strong><p>SmartPay creates and verifies transfer records; external payout confirmation must not be inferred from a pending or authorized status.</p></div>
       </div>
       {createMutation.isError && <div className="notice notice-error" role="alert">{createMutation.error.message}</div>}
       {formOpen && canWrite && (

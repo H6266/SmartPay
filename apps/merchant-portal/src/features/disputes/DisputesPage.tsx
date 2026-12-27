@@ -62,7 +62,7 @@ export default function DisputesPage() {
       />
       <div className="notice notice-info refund-note">
         <div className="notice-icon"><CircleHelp size={17} /></div>
-        <div><strong>Dispute outcomes require evidence</strong><p>ERA creates and tracks chargebacks; external provider deadlines and evidence requirements must be reconciled before financial resolution.</p></div>
+        <div><strong>Dispute outcomes require evidence</strong><p>SmartPay creates and tracks chargebacks; external provider deadlines and evidence requirements must be reconciled before financial resolution.</p></div>
       </div>
       {operationError && <div className="notice notice-error" role="alert">{operationError.message}</div>}
       {formOpen && canWrite && (
@@ -70,7 +70,7 @@ export default function DisputesPage() {
           event.preventDefault();
           const minorAmount = Number(amount);
           if (!transactionId.trim()) {
-            setInputError("Enter the ERA transaction reference.");
+            setInputError("Enter the SmartPay transaction reference.");
             return;
           }
           if (!Number.isSafeInteger(minorAmount) || minorAmount <= 0) {
@@ -82,7 +82,7 @@ export default function DisputesPage() {
         }}>
           <div className="form-panel-heading"><div><h2>Record chargeback</h2><p>The transaction must belong to the selected merchant.</p></div></div>
           <div className="refund-policy-grid">
-            <label className="filter-control"><span>ERA transaction reference</span><input className="text-input" value={transactionId} onChange={(event) => setTransactionId(event.target.value)} /></label>
+            <label className="filter-control"><span>SmartPay transaction reference</span><input className="text-input" value={transactionId} onChange={(event) => setTransactionId(event.target.value)} /></label>
             <label className="filter-control"><span>Amount · minor units</span><input className="text-input" type="number" min="1" step="1" value={amount} onChange={(event) => setAmount(event.target.value)} /></label>
             <label className="filter-control"><span>Currency</span><select className="text-input" value={currency} onChange={(event) => setCurrency(event.target.value)}>{["USD", "NGN", "GHS", "KES", "UGX", "ZAR"].map((item) => <option key={item}>{item}</option>)}</select></label>
           </div>
@@ -97,7 +97,7 @@ export default function DisputesPage() {
         {disputesQuery.isError && <div className="table-state table-error" role="alert">{disputesQuery.error.message}</div>}
         {disputesQuery.data && disputesQuery.data.length === 0 && <div className="table-state">No dispute records are available.</div>}
         {disputesQuery.data && disputesQuery.data.length > 0 && (
-          <div className="responsive-table-wrap"><table className="data-table"><thead><tr><th>ERA reference</th><th>Status</th><th>Amount</th><th>Reason</th><th>Transaction</th><th>Created</th><th>Actions</th></tr></thead><tbody>
+          <div className="responsive-table-wrap"><table className="data-table"><thead><tr><th>SmartPay reference</th><th>Status</th><th>Amount</th><th>Reason</th><th>Transaction</th><th>Created</th><th>Actions</th></tr></thead><tbody>
             {disputesQuery.data.map((chargeback) => (
               <tr key={chargeback.id}>
                 <td><code>{chargeback.id}</code></td>

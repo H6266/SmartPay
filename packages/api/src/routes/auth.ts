@@ -93,7 +93,7 @@ import {
 } from "../lib/auth.js";
 import { getRegistrationPolicySettings } from "../lib/registration-policy.js";
 
-const router = Router();
+const router: Router = Router();
 
 const PASSWORD_MIN_LENGTH = 8;
 

@@ -1,9 +1,10 @@
 import { useState } from "react";
-import { ArrowRight, ShieldCheck } from "lucide-react";
+import { ArrowRight, Fingerprint, ShieldCheck } from "lucide-react";
 import { useNavigate } from "react-router-dom";
 import { useQueryClient } from "@tanstack/react-query";
 import { startAuthentication } from "@simplewebauthn/browser";
 import { portalApi } from "../../api";
+import { AuthSplitShell } from "../../components/auth/AuthSplitShell";
 import "./auth.css";
 
 export default function MfaChallengePage() {
@@ -38,51 +39,55 @@ export default function MfaChallengePage() {
       await queryClient.invalidateQueries({ queryKey: ["portal-session"] });
       navigate(result.onboardingRequired ? "/onboarding" : "/", { replace: true });
     } catch (requestError) {
-      setError(requestError instanceof Error ? requestError.message : "Passkey verification failed.");
+      setError(
+        requestError instanceof Error ? requestError.message : "Passkey verification failed."
+      );
     } finally {
       setSubmitting(false);
     }
   };
 
   return (
-    <main className="auth-page" aria-label="Complete multi-factor authentication">
-      <section className="auth-card">
-        <div className="auth-brand"><span className="auth-brand-mark">E</span><span>ERA</span></div>
-        <div className="auth-eyebrow">ACCOUNT SECURITY</div>
-        <h1>Verify it’s you</h1>
-        <p className="subtitle">
-          Enter the 6-digit code from your authenticator app, or one unused recovery code.
-        </p>
-        {error && <div className="auth-notice auth-notice-error" role="alert">{error}</div>}
-        <form onSubmit={submit} noValidate>
-          <div className="auth-field">
-            <label htmlFor="mfa-code">Authenticator or recovery code</label>
-            <ShieldCheck className="auth-field-icon" aria-hidden="true" />
-            <input
-              id="mfa-code"
-              type="text"
-              inputMode="text"
-              autoComplete="one-time-code"
-              maxLength={16}
-              required
-              value={code}
-              onChange={(event) => setCode(event.target.value.replace(/[^a-zA-Z0-9-]/g, ""))}
-              autoFocus
-            />
-          </div>
-          <button className="auth-button" type="submit" disabled={submitting || code.length < 6}>
-            {submitting ? "Verifying…" : <>Continue <ArrowRight size={16} /></>}
-          </button>
-        </form>
-        <button
-          type="button"
-          className="auth-provider"
-          disabled={submitting}
-          onClick={() => void usePasskey()}
-        >
-          Use a passkey
+    <AuthSplitShell ariaLabel="Complete SmartPay multi-factor authentication">
+      <p className="sp-auth-eyebrow">Account Security</p>
+      <h1>Verify it&apos;s you</h1>
+      <p className="sp-auth-subtitle">
+        Enter the 6-digit code from your authenticator app or an unused recovery code.
+      </p>
+
+      {error && <div className="auth-notice auth-notice-error" role="alert">{error}</div>}
+
+      <form onSubmit={submit} noValidate className="mt-5">
+        <div className="auth-field has-icon">
+          <label htmlFor="mfa-code">Authenticator or recovery code</label>
+          <ShieldCheck className="auth-field-icon" aria-hidden="true" />
+          <input
+            id="mfa-code"
+            type="text"
+            inputMode="text"
+            autoComplete="one-time-code"
+            maxLength={16}
+            required
+            value={code}
+            onChange={(event) => setCode(event.target.value.replace(/[^a-zA-Z0-9-]/g, ""))}
+            autoFocus
+            className="font-mono tracking-widest"
+          />
+        </div>
+        <button className="auth-button" type="submit" disabled={submitting || code.length < 6}>
+          {submitting ? "Verifying…" : <>Continue <ArrowRight size={16} /></>}
         </button>
-      </section>
-    </main>
+      </form>
+
+      <button
+        type="button"
+        className="sp-passkey-btn"
+        disabled={submitting}
+        onClick={() => void usePasskey()}
+      >
+        <Fingerprint size={17} />
+        <span>Use a passkey</span>
+      </button>
+    </AuthSplitShell>
   );
 }

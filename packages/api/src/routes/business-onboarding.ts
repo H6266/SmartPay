@@ -32,7 +32,7 @@ import {
   clearAuthCookie,
 } from "../lib/auth.js";
 
-const router = Router();
+const router: Router = Router();
 
 function requirePoolAuth(req: Request, res: Response, next: NextFunction): void {
   const pool = (req.app as { authPool?: Pool }).authPool;

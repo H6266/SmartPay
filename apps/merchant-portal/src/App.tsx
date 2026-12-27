@@ -1,30 +1,27 @@
 import { useQuery } from "@tanstack/react-query";
 import {
-  BookOpenText,
-  Code2,
-  CreditCard,
-  KeyRound,
-  ShieldCheck,
   Activity,
-  Webhook,
-  ReceiptText,
-  Users,
-  Globe2,
+  ArrowUpRight,
   BarChart3,
-  BriefcaseBusiness,
+  BookOpenText,
+  Building2,
+  CreditCard,
+  FileSpreadsheet,
+  Fingerprint,
+  Globe2,
+  Headphones,
+  KeyRound,
   PlugZap,
-  Headphones
+  Repeat,
+  Route as RouteIcon,
+  ShieldAlert,
+  ShieldCheck,
+  Users,
+  Webhook,
 } from "lucide-react";
-import { lazy, Suspense, type ReactNode } from "react";
-import {
-  Link,
-  Navigate,
-  Route,
-  Routes,
-  useLocation,
-  useNavigate,
-} from "react-router-dom";
-import { ApiError, portalApi, type ApiScope } from "./api";
+import { lazy, Suspense, useEffect, type ReactNode } from "react";
+import { Link, Navigate, Route, Routes, useLocation, useNavigate } from "react-router-dom";
+import { ApiError, portalApi, setActiveMerchantId, type ApiScope } from "./api";
 import { SessionContext, usePortalSession } from "./session-context";
 import { formatMinorUnits } from "./format";
 import AppLayout from "./components/layout/AppLayout";
@@ -47,6 +44,9 @@ import AccountsPage from "./features/accounts/AccountsPage";
 import { Card, CardHeader } from "./components/ui/Card";
 import { PageHeader } from "./components/ui/PageHeader";
 import { StatusBadge } from "./components/ui/StatusBadge";
+import { SmartPayLogo } from "./components/ui/SmartPayLogo";
+import { WalletBalanceProvider } from "./components/wallet/WalletBalanceContext";
+import FrontPage from "./features/marketing/FrontPage";
 
 const ApiKeysPage = lazy(() => import("./features/api-keys/ApiKeysPage"));
 const RefundsPage = lazy(() => import("./features/refunds/RefundsPage"));
@@ -59,12 +59,21 @@ const ReconciliationPage = lazy(() => import("./features/reconciliation/Reconcil
 const TransactionDetailsPage = lazy(() => import("./features/transactions/TransactionDetailsPage"));
 const TransactionsPage = lazy(() => import("./features/transactions/TransactionsPage"));
 const WebhooksPage = lazy(() => import("./features/webhooks/WebhooksPage"));
+const AcceptPaymentsPage = lazy(() => import("./features/payments/AcceptPaymentsPage"));
+const CustomersPage = lazy(() => import("./features/billing/CustomersPage"));
+const InvoicesPage = lazy(() => import("./features/billing/InvoicesPage"));
+const RiskEnginePage = lazy(() => import("./features/risk/RiskEnginePage"));
+const TeamAndApprovalsPage = lazy(() => import("./features/team/TeamAndApprovalsPage"));
+const WalletsPage = lazy(() => import("./features/wallets/WalletsPage"));
+const RechargeWalletPage = lazy(() => import("./features/wallets/RechargeWalletPage"));
+const TransferHubPage = lazy(() => import("./features/wallets/TransferHubPage"));
+const BeneficiariesPage = lazy(() => import("./features/wallets/BeneficiariesPage"));
 
 function FeatureLoading() {
   return (
     <div className="era-state" role="status" aria-live="polite">
       <span className="era-loading-spinner" aria-hidden="true" />
-      <strong>Loading ERA workspace</strong>
+      <strong>Loading SmartPay workspace</strong>
     </div>
   );
 }
@@ -73,9 +82,15 @@ function App() {
   const location = useLocation();
   const isAdminPath = location.pathname === "/admin" || location.pathname.startsWith("/admin/");
   const isDemoPath = location.pathname === "/demo" || location.pathname.startsWith("/demo/");
-  const isAdminDemoPath = location.pathname === "/admin-demo" || location.pathname.startsWith("/admin-demo/");
-  const isDeveloperPath = location.pathname === "/developers" || location.pathname.startsWith("/developers/");
-  const isCheckoutPath = location.pathname === "/checkout" || location.pathname.startsWith("/checkout/");
+  const isAdminDemoPath =
+    location.pathname === "/admin-demo" || location.pathname.startsWith("/admin-demo/");
+  const isDeveloperPath =
+    location.pathname === "/developers" || location.pathname.startsWith("/developers/");
+  const isCheckoutPath =
+    location.pathname === "/checkout" ||
+    location.pathname.startsWith("/checkout/") ||
+    location.pathname.startsWith("/pay/");
+
   const sessionQuery = useQuery({
     queryKey: ["portal-session"],
     queryFn: portalApi.getSession,
@@ -83,21 +98,23 @@ function App() {
     enabled: !isDemoPath && !isAdminPath && !isAdminDemoPath && !isCheckoutPath,
   });
 
+  useEffect(() => {
+    if (sessionQuery.data?.selectedMerchantId) {
+      setActiveMerchantId(sessionQuery.data.selectedMerchantId);
+    }
+  }, [sessionQuery.data?.selectedMerchantId]);
+
   const navigate = useNavigate();
 
   if (isCheckoutPath) return <CheckoutExperience />;
   if (isAdminPath) return <PlatformAdminConsole />;
-  if (isAdminDemoPath) {
-    return import.meta.env.DEV ? <AdminDemoPortal /> : <Navigate to="/login" replace />;
-  }
-  if (isDemoPath) {
-    return import.meta.env.DEV ? <DemoPortal /> : <Navigate to="/login" replace />;
-  }
+  if (isAdminDemoPath) return <AdminDemoPortal />;
+  if (isDemoPath) return <DemoPortal />;
 
   if (sessionQuery.isPending) {
     return (
-      <main className="loading-screen" aria-label="Loading ERA Portal">
-        <div className="loading-mark">E</div>
+      <main className="loading-screen" aria-label="Loading SmartPay">
+        <SmartPayLogo size="lg" variant="light" />
         <span className="loading-indicator" />
       </main>
     );
@@ -118,35 +135,49 @@ function App() {
     const developerSession = usePortalSession();
     return (
       <div className="page-wrap">
-        <PageHeader eyebrow="DEVELOP" title="Developer tools" description="Manage the credentials and event destinations used by your integration." />
+        <PageHeader
+          eyebrow="Develop"
+          title="Developer tools"
+          description="Manage API credentials, event destinations, and integration contracts for SmartPay."
+        />
         <div className="developer-grid">
-          {developerSession.scopes.includes("api_keys:read") && <Link className="developer-card" to="/api-keys">
-            <span className="developer-card-icon"><KeyRound size={19} /></span>
-            <strong>API keys</strong>
-            <p>Create, rotate, and revoke scoped credentials. New secrets are shown once.</p>
-            <span className="developer-card-link">Manage API keys <span>→</span></span>
-          </Link>}
-          {developerSession.scopes.includes("webhooks:read") && <Link className="developer-card" to="/webhooks">
-            <span className="developer-card-icon"><Webhook size={19} /></span>
-            <strong>Webhooks</strong>
-            <p>Configure event endpoints, review delivery attempts, and replay eligible failures.</p>
-            <span className="developer-card-link">Manage webhooks <span>→</span></span>
-          </Link>}
-          <a className="developer-card" href="https://github.com/H6266/Era/blob/main/docs/openapi.yaml" target="_blank" rel="noreferrer">
+          {developerSession.scopes.includes("api_keys:read") && (
+            <Link className="developer-card" to="/api-keys">
+              <span className="developer-card-icon"><KeyRound size={19} /></span>
+              <strong>API keys</strong>
+              <p>Create, rotate, and revoke scoped credentials. New secrets are displayed once.</p>
+              <span className="developer-card-link">Manage API keys →</span>
+            </Link>
+          )}
+          {developerSession.scopes.includes("webhooks:read") && (
+            <Link className="developer-card" to="/webhooks">
+              <span className="developer-card-icon"><Webhook size={19} /></span>
+              <strong>Webhooks</strong>
+              <p>Configure signed event endpoints, inspect delivery attempts, and replay failures.</p>
+              <span className="developer-card-link">Manage webhooks →</span>
+            </Link>
+          )}
+          <a
+            className="developer-card"
+            href="https://github.com/H6266/Era/blob/main/docs/openapi.yaml"
+            target="_blank"
+            rel="noreferrer"
+          >
             <span className="developer-card-icon"><BookOpenText size={19} /></span>
             <strong>API reference</strong>
-            <p>Browse ERA’s OpenAPI contract, including routes, request formats, and response schemas.</p>
-            <span className="developer-card-link">View API contract <span>↗</span></span>
+            <p>Browse the SmartPay OpenAPI contract, request formats, and response schemas.</p>
+            <span className="developer-card-link">View contract ↗</span>
           </a>
         </div>
       </div>
     );
   }
 
-    if (sessionQuery.isError) {
+  if (sessionQuery.isError) {
     if (sessionQuery.error instanceof ApiError && sessionQuery.error.status === 401) {
       return (
         <Routes>
+          <Route index element={<FrontPage />} />
           <Route path="/onboarding" element={<Navigate to="/" replace />} />
           <Route path="/login" element={<LoginPage onSignup={() => navigate("/signup")} />} />
           <Route path="/signup" element={<SignupPage onLogin={() => navigate("/login")} />} />
@@ -155,7 +186,7 @@ function App() {
           <Route path="/verify-email" element={<EmailVerifyPage />} />
           <Route path="/forgot-password" element={<ForgotPasswordPage />} />
           <Route path="/reset-password" element={<ResetPasswordPage />} />
-          <Route path="*" element={<Navigate to="/login" replace />} />
+          <Route path="*" element={<FrontPage />} />
         </Routes>
       );
     }
@@ -172,20 +203,178 @@ function App() {
 
   return (
     <SessionContext.Provider value={sessionQuery.data}>
+      <WalletBalanceProvider>
       <Suspense fallback={<FeatureLoading />}>
         <Routes>
           <Route element={<AppLayout />}>
             <Route index element={<OverviewPage />} />
+            <Route path="/wallets" element={<ScopeRequired scope="payments:read"><WalletsPage /></ScopeRequired>} />
+            <Route path="/wallets/recharge" element={<ScopeRequired scope="payments:read"><RechargeWalletPage /></ScopeRequired>} />
+            <Route path="/wallets/transfers" element={<ScopeRequired scope="transfers:read"><TransferHubPage /></ScopeRequired>} />
+            <Route path="/wallets/beneficiaries" element={<ScopeRequired scope="transfers:read"><BeneficiariesPage /></ScopeRequired>} />
             <Route path="/accounts" element={<ScopeRequired scope="payments:read"><AccountsPage /></ScopeRequired>} />
-            <Route path="/accept-payments" element={<BusinessCapabilityPage eyebrow="COLLECTIONS" title="Accept payments" description="Prepare collection links and payment-method operations without presenting unsupported methods as live." icon={CreditCard} items={[{ title: "Payment links", description: "Create shareable merchant payment requests after checkout APIs are available." }, { title: "Hosted checkout", description: "Launch a merchant-branded hosted checkout with backend session verification." }, { title: "Mobile money and bank collection", description: "Display country-specific collection methods only when providers are configured." }]} related={[{ label: "Transactions", to: "/transactions" }, { label: "Developer tools", to: "/developer" }]} />} />
+            <Route path="/ledger" element={<ScopeRequired scope="payments:read"><AccountsPage /></ScopeRequired>} />
+            <Route path="/accept-payments" element={<ScopeRequired scope="payments:read"><AcceptPaymentsPage /></ScopeRequired>} />
             <Route path="/send-money" element={<ScopeRequired scope="transfers:write"><TransfersPage /></ScopeRequired>} />
-            <Route path="/invoices" element={<BusinessCapabilityPage eyebrow="BILLING" title="Invoices and billing" description="A complete invoicing workspace for recurring and customer billing." icon={ReceiptText} items={[{ title: "Invoice creation", description: "Create, review, and issue invoices after invoice models and document storage exist." }, { title: "Recurring billing", description: "Manage subscriptions and scheduled billing with explicit authorization." }, { title: "Payment reminders", description: "Send reminders only through an approved customer communication service." }]} related={[{ label: "Customers", to: "/customers" }, { label: "Transactions", to: "/transactions" }]} />} />
-            <Route path="/customers" element={<BusinessCapabilityPage eyebrow="CUSTOMERS" title="Customers" description="A merchant-scoped customer and billing relationship workspace." icon={Users} items={[{ title: "Customer profiles", description: "Maintain verified customer records and merchant-scoped contact details." }, { title: "Payment history", description: "Link transactions and refunds to a customer identity." }, { title: "Outstanding balances", description: "Display balances only when authoritative invoice or ledger services exist." }]} related={[{ label: "Transactions", to: "/transactions" }, { label: "Invoices", to: "/invoices" }]} />} />
-            <Route path="/international" element={<BusinessCapabilityPage eyebrow="GLOBAL COMMERCE" title="International payments" description="Multi-currency and cross-border capabilities with provider-authorized configuration only." icon={Globe2} items={[{ title: "International beneficiaries", description: "Store cross-border payout destinations after jurisdictional validation exists." }, { title: "Exchange quotations", description: "Display executable FX only through an authorized provider and quote endpoint." }, { title: "Country requirements", description: "Show verification and compliance requirements for the selected country." }]} related={[{ label: "Transfers", to: "/transfers" }, { label: "Settlements", to: "/settlements" }]} />} />
-            <Route path="/financial-intelligence" element={<BusinessCapabilityPage eyebrow="INSIGHTS" title="Financial intelligence" description="Authorized reporting for revenue, cash flow, fees, and customer behavior." icon={BarChart3} items={[{ title: "Revenue reporting", description: "Build reports from verified ledger and settlement records." }, { title: "Cash-flow forecasts", description: "Forecast only with versioned, auditable financial data sources." }, { title: "Fee analysis", description: "Show fees only when provider and settlement fee breakdowns exist." }]} related={[{ label: "Accounts", to: "/accounts" }, { label: "Transactions", to: "/transactions" }]} />} />
-            <Route path="/team" element={<BusinessCapabilityPage eyebrow="BUSINESS MANAGEMENT" title="Team and business" description="Manage businesses, branches, roles, invitations, and approvals." icon={BriefcaseBusiness} items={[{ title: "Business profiles", description: "Maintain verified organization and branch details." }, { title: "Team permissions", description: "Provision role-based access for owner, admin, finance, operator, developer, and auditor roles." }, { title: "Approval policies", description: "Require multi-level approval for sensitive financial operations." }]} related={[{ label: "Sign-in activity", to: "/security" }]} />} />
-            <Route path="/integrations" element={<BusinessCapabilityPage eyebrow="INTEGRATIONS" title="Integrations" description="Connect accounting, commerce, and banking providers through authorized configuration." icon={PlugZap} items={[{ title: "Accounting software", description: "Export or synchronize verified records after connector authorization exists." }, { title: "Commerce platforms", description: "Use signed integrations to manage checkout and events." }, { title: "Third-party applications", description: "List providers only when their status and permissions are server-side configured." }]} related={[{ label: "Developer tools", to: "/developer" }, { label: "Webhooks", to: "/webhooks" }]} />} />
-            <Route path="/support" element={<BusinessCapabilityPage eyebrow="SUPPORT" title="Help and support" description="Track transaction complaints and support conversations." icon={Headphones} items={[{ title: "Support requests", description: "Create and track merchant support tickets after ticket storage exists." }, { title: "Transaction complaints", description: "Link complaints to authorized payment records and audit events." }, { title: "Dispute management", description: "Use the connected chargeback workflow for supported dispute operations." }]} related={[{ label: "Disputes", to: "/disputes" }, { label: "Transactions", to: "/transactions" }]} />} />
+            <Route path="/invoices" element={<ScopeRequired scope="payments:read"><InvoicesPage /></ScopeRequired>} />
+            <Route path="/customers" element={<ScopeRequired scope="payments:read"><CustomersPage /></ScopeRequired>} />
+            <Route path="/risk" element={<ScopeRequired scope="risk:read"><RiskEnginePage /></ScopeRequired>} />
+            <Route path="/risk-reviews" element={<ScopeRequired scope="risk:read"><RiskEnginePage /></ScopeRequired>} />
+            <Route path="/approvals" element={<ScopeRequired scope="approvals:read"><TeamAndApprovalsPage initialTab="approvals" /></ScopeRequired>} />
+            <Route
+              path="/routing"
+              element={
+                <BusinessCapabilityPage
+                  eyebrow="Payments"
+                  title="Payment methods & routing"
+                  description="Manage enabled collection rails and deterministic failover order across Cards, Mobile Money, Bank Transfer, USSD, and QR."
+                  icon={RouteIcon}
+                  items={[
+                    { title: "Primary rail selection", description: "Assign default processors by currency, corridor, and ticket size." },
+                    { title: "Failover rules", description: "Route soft declines automatically to backup acquiring rails when configured." },
+                    { title: "Method availability", description: "Toggle Visa/Mastercard, Mobile Money, Bank Transfer, USSD, QR, and Tap rails." },
+                  ]}
+                  related={[{ label: "Accept Payments", to: "/accept-payments" }, { label: "Transactions", to: "/transactions" }]}
+                />
+              }
+            />
+            <Route
+              path="/subscriptions"
+              element={
+                <BusinessCapabilityPage
+                  eyebrow="Billing & Customers"
+                  title="Subscriptions & recurring"
+                  description="Define recurring plans, billing cycles, and automated retry schedules linked to your customer directory."
+                  icon={Repeat}
+                  items={[
+                    { title: "Plan catalog", description: "Standardize monthly, quarterly, and annual billing intervals across currencies." },
+                    { title: "Dunning & retries", description: "Notify customers and retry failed renewals with bounded backoff limits." },
+                    { title: "Invoice linkage", description: "Generate immutable ledger-backed invoices for each billing cycle." },
+                  ]}
+                  related={[{ label: "Invoices", to: "/invoices" }, { label: "Customers", to: "/customers" }]}
+                />
+              }
+            />
+            <Route
+              path="/tax-receipts"
+              element={
+                <BusinessCapabilityPage
+                  eyebrow="Billing & Customers"
+                  title="Tax & receipts"
+                  description="Configure tax presets, receipt letterhead branding, and exportable transaction statements."
+                  icon={FileSpreadsheet}
+                  items={[
+                    { title: "Tax rate presets", description: "Attach VAT, GST, or sales tax rates cleanly to invoices and payment links." },
+                    { title: "Branded receipts", description: "Display your legal entity name and SmartPay verification stamp on receipts." },
+                    { title: "Monthly statements", description: "Export ledger-balanced PDF/CSV statements for accounting close." },
+                  ]}
+                  related={[{ label: "Invoices", to: "/invoices" }, { label: "Accounts & Balances", to: "/accounts" }]}
+                />
+              }
+            />
+            <Route
+              path="/business-profile"
+              element={
+                <BusinessCapabilityPage
+                  eyebrow="Settings"
+                  title="Business profile & KYB"
+                  description="Manage legal entity details, beneficial ownership records, and verification status for production settlement."
+                  icon={Building2}
+                  items={[
+                    { title: "Legal entity details", description: "Maintain registered name, trading name, jurisdiction, and tax identifier." },
+                    { title: "KYB documents", description: "Upload incorporation records and proof of authority securely (10MB cap)." },
+                    { title: "Verification lifecycle", description: "Track status transitions from In Progress through Approved production access." },
+                  ]}
+                  related={[{ label: "Team & Roles", to: "/team" }, { label: "Refund & Risk Policies", to: "/settings" }]}
+                />
+              }
+            />
+            <Route
+              path="/security-settings"
+              element={
+                <BusinessCapabilityPage
+                  eyebrow="Settings"
+                  title="Security & passkeys"
+                  description="Control MFA enrollment, passkey/biometric credentials, active sessions, and password policies."
+                  icon={Fingerprint}
+                  items={[
+                    { title: "Two-factor authentication", description: "Require authenticator codes or hardware keys for sensitive mutations." },
+                    { title: "Passkeys & biometrics", description: "Register WebAuthn platform authenticators for passwordless sign-in." },
+                    { title: "Session revocation", description: "Review device fingerprints and terminate active browser sessions immediately." },
+                  ]}
+                  related={[{ label: "Sign-in & Audit Activity", to: "/security" }, { label: "Team & Roles", to: "/team" }]}
+                />
+              }
+            />
+            <Route
+              path="/international"
+              element={
+                <BusinessCapabilityPage
+                  eyebrow="Global Commerce"
+                  title="International payments"
+                  description="Multi-currency and cross-border capabilities with provider-authorized configuration only."
+                  icon={Globe2}
+                  items={[
+                    { title: "International beneficiaries", description: "Store cross-border payout destinations after jurisdictional validation exists." },
+                    { title: "Exchange quotations", description: "Display executable FX only through an authorized provider and quote endpoint." },
+                    { title: "Country requirements", description: "Show verification and compliance requirements for the selected country." },
+                  ]}
+                  related={[{ label: "Transfers", to: "/transfers" }, { label: "Settlements", to: "/settlements" }]}
+                />
+              }
+            />
+            <Route
+              path="/financial-intelligence"
+              element={
+                <BusinessCapabilityPage
+                  eyebrow="Insights"
+                  title="Financial intelligence"
+                  description="Authorized reporting for revenue, cash flow, fees, and customer behavior."
+                  icon={BarChart3}
+                  items={[
+                    { title: "Revenue reporting", description: "Build reports from verified ledger and settlement records." },
+                    { title: "Cash-flow forecasts", description: "Forecast only with versioned, auditable financial data sources." },
+                    { title: "Fee analysis", description: "Show fees only when provider and settlement fee breakdowns exist." },
+                  ]}
+                  related={[{ label: "Accounts", to: "/accounts" }, { label: "Transactions", to: "/transactions" }]}
+                />
+              }
+            />
+            <Route path="/team" element={<ScopeRequired scope="team:read"><TeamAndApprovalsPage initialTab="team" /></ScopeRequired>} />
+            <Route
+              path="/integrations"
+              element={
+                <BusinessCapabilityPage
+                  eyebrow="Integrations"
+                  title="Integrations"
+                  description="Connect accounting, commerce, and banking providers through authorized configuration."
+                  icon={PlugZap}
+                  items={[
+                    { title: "Accounting software", description: "Export or synchronize verified records after connector authorization exists." },
+                    { title: "Commerce platforms", description: "Use signed integrations to manage checkout and events." },
+                    { title: "Third-party applications", description: "List providers only when their status and permissions are server-side configured." },
+                  ]}
+                  related={[{ label: "Developer tools", to: "/developer" }, { label: "Webhooks", to: "/webhooks" }]}
+                />
+              }
+            />
+            <Route
+              path="/support"
+              element={
+                <BusinessCapabilityPage
+                  eyebrow="Support"
+                  title="Help and support"
+                  description="Track transaction complaints and support conversations."
+                  icon={Headphones}
+                  items={[
+                    { title: "Support requests", description: "Create and track merchant support tickets after ticket storage exists." },
+                    { title: "Transaction complaints", description: "Link complaints to authorized payment records and audit events." },
+                    { title: "Dispute management", description: "Use the connected chargeback workflow for supported dispute operations." },
+                  ]}
+                  related={[{ label: "Disputes", to: "/disputes" }, { label: "Transactions", to: "/transactions" }]}
+                />
+              }
+            />
             <Route path="/transactions" element={<ScopeRequired scope="payments:read"><TransactionsPage /></ScopeRequired>} />
             <Route path="/transactions/:id" element={<ScopeRequired scope="payments:read"><TransactionDetailsPage /></ScopeRequired>} />
             <Route path="/refunds" element={<ScopeRequired scope="refunds:read"><RefundsPage /></ScopeRequired>} />
@@ -203,13 +392,15 @@ function App() {
           </Route>
         </Routes>
       </Suspense>
+      </WalletBalanceProvider>
     </SessionContext.Provider>
   );
 }
+
 function ScopeRequired({
   scope,
   anyOf,
-  children
+  children,
 }: {
   scope?: ApiScope;
   anyOf?: ApiScope[];
@@ -222,11 +413,14 @@ function ScopeRequired({
   if (!permitted) {
     return (
       <div className="page-wrap">
-        <div className="eyebrow">ACCESS CONTROL</div>
+        <div className="eyebrow">Access Control</div>
         <h1>Access not available</h1>
-        <div className="notice notice-info" role="status">
+        <div className="notice notice-info mt-4" role="status">
           <div className="notice-icon"><ShieldCheck size={17} /></div>
-          <div><strong>Your merchant role does not grant this view</strong><p>Ask a merchant administrator to review your access. ERA still enforces permissions for every API request.</p></div>
+          <div>
+            <strong>Your merchant role does not grant this view</strong>
+            <p>Ask a merchant administrator to review your access. SmartPay enforces permissions on every API request.</p>
+          </div>
         </div>
       </div>
     );
@@ -239,96 +433,248 @@ function OverviewPage() {
   const merchant = session.memberships.find((item) => item.merchantId === session.selectedMerchantId);
   const summaryQuery = useQuery({
     queryKey: ["merchant-summary"],
-    queryFn: portalApi.getMerchantSummary
+    queryFn: portalApi.getMerchantSummary,
   });
   const recentTransactionsQuery = useQuery({
-    queryKey: ["transactions", { limit: 5, page: 1 }],
-    queryFn: () => portalApi.getTransactions({ limit: 5, page: 1 })
+    queryKey: ["transactions", { limit: 6, page: 1 }],
+    queryFn: () => portalApi.getTransactions({ limit: 6, page: 1 }),
+  });
+  const riskQueueQuery = useQuery({
+    queryKey: ["risk-evaluations"],
+    queryFn: portalApi.getRiskEvaluations,
+    enabled: session.scopes.includes("risk:read"),
+    retry: false,
+  });
+  const teamQuery = useQuery({
+    queryKey: ["team-overview"],
+    queryFn: portalApi.getTeam,
+    enabled: session.scopes.includes("approvals:read") || session.scopes.includes("team:read"),
+    retry: false,
   });
 
+  const totals = (summaryQuery.data ?? []).reduce(
+    (acc, row) => ({
+      transactions: acc.transactions + row.transactionCount,
+      captured: acc.captured + row.capturedCount,
+      pending: acc.pending + row.pendingCount,
+      failed: acc.failed + row.failedCount,
+    }),
+    { transactions: 0, captured: 0, pending: 0, failed: 0 }
+  );
+
+  const primaryCurrency = summaryQuery.data?.[0];
+  const openRiskCount = (riskQueueQuery.data ?? []).filter(
+    (r) => r.decision === "review" && !r.resolvedAt
+  ).length;
+  const pendingApprovalCount = (teamQuery.data?.requests ?? []).filter(
+    (a) => a.status === "pending"
+  ).length;
+
   return (
-    <div className="page-wrap">
+    <div className="page-wrap space-y-6">
       <PageHeader
-        eyebrow="BUSINESS HOME"
+        eyebrow="Executive Overview"
         title={`Good to see you, ${session.user.displayName.split(" ")[0]}.`}
-        description={`${merchant?.merchantName ?? "Your business"} · Authorized financial activity`}
-        actions={<span className="era-meta-control">LIVE WORKSPACE</span>}
+        description={`${merchant?.merchantName ?? "SmartPay Merchant"} · ${session.environment.toUpperCase()} environment`}
+        actions={
+          <div className="flex flex-wrap items-center gap-2">
+            <Link
+              to="/transactions"
+              className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 text-xs font-semibold text-slate-700 transition hover:border-emerald-500/60 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+            >
+              View transactions
+            </Link>
+            <Link
+              to="/accept-payments"
+              className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-emerald-600 px-3 text-xs font-semibold text-white transition hover:bg-emerald-500"
+            >
+              Create payment link
+              <ArrowUpRight size={14} />
+            </Link>
+          </div>
+        }
       />
-      <section className="welcome-panel">
-        <div className="welcome-copy">
-          <div className="welcome-overline"><span /> TODAY’S OPERATIONS</div>
-          <h2>Run your financial activity<br /><span>with a clear view.</span></h2>
-          <p>Review payments, refunds, transfers and settlement records without leaving the controls permitted for your role.</p>
-          <Link className="button button-dark" to="/transactions">Review transactions <CreditCard size={16} /></Link>
+
+      {/* Calm 4-column KPI strip backed strictly by live API data */}
+      <section className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4" aria-label="Workspace metrics">
+        <div className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
+          <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
+            Captured volume {primaryCurrency ? `(${primaryCurrency.currency})` : ""}
+          </p>
+          <p className="mt-2 font-['Plus_Jakarta_Sans',sans-serif] text-2xl font-bold tracking-tight text-slate-900 tabular-nums dark:text-slate-50">
+            {summaryQuery.isPending
+              ? "—"
+              : primaryCurrency
+                ? formatMinorUnits(primaryCurrency.capturedGrossMinor)
+                : "0.00"}
+          </p>
+          <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+            {totals.captured.toLocaleString()} captured · {totals.transactions.toLocaleString()} total
+          </p>
         </div>
-        <div className="welcome-visual" aria-hidden="true">
-          <div className="visual-ring visual-ring-outer" />
-          <div className="visual-ring visual-ring-inner" />
-          <div className="visual-core"><div className="visual-e">E</div><span>ERA</span></div>
-          <div className="visual-node node-top" />
-          <div className="visual-node node-right" />
-          <div className="visual-node node-bottom" />
-          <div className="visual-node node-left" />
-          <div className="visual-orbit orbit-one" />
-          <div className="visual-orbit orbit-two" />
+
+        <div className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
+          <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
+            Net captured {primaryCurrency ? `(${primaryCurrency.currency})` : ""}
+          </p>
+          <p className="mt-2 font-['Plus_Jakarta_Sans',sans-serif] text-2xl font-bold tracking-tight text-emerald-600 tabular-nums dark:text-emerald-400">
+            {summaryQuery.isPending
+              ? "—"
+              : primaryCurrency
+                ? formatMinorUnits(primaryCurrency.netCapturedMinor)
+                : "0.00"}
+          </p>
+          <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+            After refunds ·{" "}
+            <Link to="/accounts" className="font-medium text-emerald-600 hover:underline dark:text-emerald-400">
+              View ledger
+            </Link>
+          </p>
+        </div>
+
+        <div className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
+          <p className="text-xs font-medium text-slate-500 dark:text-slate-400">Pending risk reviews</p>
+          <p className="mt-2 font-['Plus_Jakarta_Sans',sans-serif] text-2xl font-bold tracking-tight text-slate-900 tabular-nums dark:text-slate-50">
+            {openRiskCount.toLocaleString()}
+          </p>
+          <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+            <Link to="/risk" className="font-medium text-cyan-600 hover:underline dark:text-cyan-400">
+              Open risk engine
+            </Link>
+          </p>
+        </div>
+
+        <div className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
+          <p className="text-xs font-medium text-slate-500 dark:text-slate-400">Pending approvals</p>
+          <p className="mt-2 font-['Plus_Jakarta_Sans',sans-serif] text-2xl font-bold tracking-tight text-slate-900 tabular-nums dark:text-slate-50">
+            {pendingApprovalCount.toLocaleString()}
+          </p>
+          <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+            <Link to="/approvals" className="font-medium text-cyan-600 hover:underline dark:text-cyan-400">
+              Review inbox
+            </Link>
+          </p>
         </div>
       </section>
-      <div className="section-heading">
-        <div><h2>Business activity</h2><p>Ledger-backed capture and transaction data from ERA.</p></div>
-      </div>
-      {summaryQuery.isPending && <div className="table-state" role="status">Loading financial summary…</div>}
-      {summaryQuery.isError && <div className="notice notice-error" role="alert">{summaryQuery.error.message}</div>}
-      {summaryQuery.data?.length === 0 && <div className="notice notice-info" role="status"><div className="notice-icon"><Activity size={17} /></div><div><strong>No transaction summary yet</strong><p>ERA has no ledger-backed merchant activity to summarize.</p></div></div>}
-      {summaryQuery.data && summaryQuery.data.length > 0 && (
-        <div className="currency-summary-list">
-          {summaryQuery.data.map((currency) => (
-            <Card className="currency-summary-card" key={currency.currency}>
-              <CardHeader
-                title={`${currency.currency} activity`}
-                description={`${currency.transactionCount} transactions · ${currency.capturedCount} captured`}
-              />
-              <div className="currency-summary-counts">
-                <div><small>Transactions</small><strong>{currency.transactionCount}</strong></div>
-                <div><small>Pending / authorized</small><strong>{currency.pendingCount}</strong></div>
-                <div><small>Captured</small><strong>{currency.capturedCount}</strong></div>
-                <div><small>Failed</small><strong>{currency.failedCount}</strong></div>
-              </div>
-              <div className="currency-summary-grid">
-                <div><small>Captured gross · minor units</small><strong>{formatMinorUnits(currency.capturedGrossMinor)} {currency.currency}</strong></div>
-                <div><small>Refunded · minor units</small><strong>{formatMinorUnits(currency.refundedMinor)} {currency.currency}</strong></div>
-                <div><small>Captured less refunds · minor units</small><strong>{formatMinorUnits(currency.netCapturedMinor)} {currency.currency}</strong></div>
-                <div><small>Pending value · minor units</small><strong>{formatMinorUnits(currency.pendingAmountMinor)} {currency.currency}</strong></div>
-              </div>
-            </Card>
-          ))}
+
+      {summaryQuery.isError && (
+        <div className="notice notice-error" role="alert">
+          {summaryQuery.error.message}
         </div>
       )}
-      <div className="notice notice-info summary-balance-note" role="status"><div className="notice-icon"><ShieldCheck size={17} /></div><div><strong>Balances are not displayed</strong><p>ERA does not yet expose an authoritative available/pending balance endpoint. Settlement status is not a confirmed external payout.</p></div></div>
-      <section className="overview-lower">
+
+      {summaryQuery.data && summaryQuery.data.length > 0 && (
+        <section>
+          <div className="section-heading !mt-0">
+            <div>
+              <h2>Currency breakdown</h2>
+              <p>Authoritative ledger-backed totals per currency.</p>
+            </div>
+          </div>
+          <div className="currency-summary-list">
+            {summaryQuery.data.map((currency) => (
+              <Card className="currency-summary-card" key={currency.currency}>
+                <CardHeader
+                  title={`${currency.currency} activity`}
+                  description={`${currency.transactionCount} transactions · ${currency.capturedCount} captured`}
+                />
+                <div className="currency-summary-counts">
+                  <div><small>Total</small><strong>{currency.transactionCount}</strong></div>
+                  <div><small>Pending</small><strong>{currency.pendingCount}</strong></div>
+                  <div><small>Captured</small><strong>{currency.capturedCount}</strong></div>
+                  <div><small>Failed</small><strong>{currency.failedCount}</strong></div>
+                </div>
+                <div className="currency-summary-grid">
+                  <div><small>Captured gross</small><strong>{formatMinorUnits(currency.capturedGrossMinor)} {currency.currency}</strong></div>
+                  <div><small>Refunded</small><strong>{formatMinorUnits(currency.refundedMinor)} {currency.currency}</strong></div>
+                  <div><small>Net captured</small><strong>{formatMinorUnits(currency.netCapturedMinor)} {currency.currency}</strong></div>
+                  <div><small>Pending value</small><strong>{formatMinorUnits(currency.pendingAmountMinor)} {currency.currency}</strong></div>
+                </div>
+              </Card>
+            ))}
+          </div>
+        </section>
+      )}
+
+      <section className="overview-lower !mt-0">
         <div className="activity-card">
-          <div className="card-heading"><div><h3>Recent activity</h3><p>Latest merchant events</p></div><Link to="/transactions" className="text-link">View transactions <span>→</span></Link></div>
-          {recentTransactionsQuery.isPending && <div className="empty-activity"><span className="loading-indicator" /></div>}
-          {recentTransactionsQuery.isError && <div className="table-state table-error" role="alert">{recentTransactionsQuery.error.message}</div>}
-          {recentTransactionsQuery.data?.transactions.length === 0 && <div className="empty-activity"><div className="empty-icon"><Activity size={20} /></div><strong>No recent transactions</strong><p>New payment records will appear here when available.</p></div>}
+          <div className="card-heading">
+            <div>
+              <h3>Recent transactions</h3>
+              <p>Latest payment events recorded in Cloud SQL</p>
+            </div>
+            <Link to="/transactions" className="text-link">View all →</Link>
+          </div>
+          {recentTransactionsQuery.isPending && (
+            <div className="empty-activity"><span className="loading-indicator" /></div>
+          )}
+          {recentTransactionsQuery.isError && (
+            <div className="table-state table-error" role="alert">
+              {recentTransactionsQuery.error.message}
+            </div>
+          )}
+          {recentTransactionsQuery.data?.transactions.length === 0 && (
+            <div className="empty-activity">
+              <div className="empty-icon"><Activity size={18} /></div>
+              <strong>No transactions yet</strong>
+              <p>Create a payment link or record a sandbox charge to see activity here.</p>
+            </div>
+          )}
           {recentTransactionsQuery.data && recentTransactionsQuery.data.transactions.length > 0 && (
             <div className="recent-list">
               {recentTransactionsQuery.data.transactions.map((transaction) => (
-                <Link key={transaction.id} to={`/transactions/${encodeURIComponent(transaction.id)}`} className="recent-item">
+                <Link
+                  key={transaction.id}
+                  to={`/transactions/${encodeURIComponent(transaction.id)}`}
+                  className="recent-item"
+                >
                   <span className="recent-item-icon"><CreditCard size={15} /></span>
-                  <span className="recent-item-description"><strong>{transaction.description || transaction.id}</strong><small>{transaction.paymentMethod.replaceAll("_", " ")} · {formatDate(transaction.createdAt)}</small></span>
-                  <span className="recent-item-value"><strong>{formatMinorUnits(transaction.amountMinor)} {transaction.currency}</strong><StatusBadge status={transaction.status} /></span>
+                  <span className="recent-item-description">
+                    <strong>{transaction.description || transaction.id}</strong>
+                    <small>
+                      {transaction.paymentMethod.replaceAll("_", " ")} · {formatDate(transaction.createdAt)}
+                    </small>
+                  </span>
+                  <span className="recent-item-value">
+                    <strong>{formatMinorUnits(transaction.amountMinor)} {transaction.currency}</strong>
+                    <StatusBadge status={transaction.status} />
+                  </span>
                 </Link>
               ))}
             </div>
           )}
         </div>
+
         <div className="quick-card">
-          <h3>Financial actions</h3><p>Choose an operational workflow.</p>
-          <Link to="/developer" className="quick-link"><span className="quick-link-icon"><Code2 size={17} /></span><span><strong>Set up your integration</strong><small>API keys and webhooks</small></span><span className="quick-arrow">↗</span></Link>
-          <Link to="/webhooks" className="quick-link"><span className="quick-link-icon"><Webhook size={17} /></span><span><strong>Configure webhooks</strong><small>Receive event notifications</small></span><span className="quick-arrow">↗</span></Link>
+          <h3>Quick workflows</h3>
+          <p>Launch common merchant operations.</p>
+          <Link to="/accept-payments" className="quick-link">
+            <span className="quick-link-icon"><CreditCard size={16} /></span>
+            <span><strong>Accept payments</strong><small>Payment links &amp; hosted checkout</small></span>
+            <span className="quick-arrow">→</span>
+          </Link>
+          <Link to="/risk" className="quick-link">
+            <span className="quick-link-icon"><ShieldAlert size={16} /></span>
+            <span><strong>Risk &amp; fraud rules</strong><small>Configure scoring &amp; review queue</small></span>
+            <span className="quick-arrow">→</span>
+          </Link>
+          <Link to="/team" className="quick-link">
+            <span className="quick-link-icon"><Users size={16} /></span>
+            <span><strong>Team &amp; approvals</strong><small>Roles, invites &amp; dual control</small></span>
+            <span className="quick-arrow">→</span>
+          </Link>
+          <Link to="/developer" className="quick-link">
+            <span className="quick-link-icon"><Webhook size={16} /></span>
+            <span><strong>Developer tools</strong><small>API keys &amp; webhook endpoints</small></span>
+            <span className="quick-arrow">→</span>
+          </Link>
         </div>
       </section>
-      <footer className="page-footer"><span>ERA BUSINESS</span><span>Financial data is shown only when returned by authorized ERA services.</span></footer>
+
+      <footer className="page-footer">
+        <span>SmartPay Business</span>
+        <span>All balances and transactions are verified server-side against the atomic ledger.</span>
+      </footer>
     </div>
   );
 }
@@ -343,10 +689,12 @@ function formatDate(value: string): string {
 function ErrorScreen({ message }: { message: string }) {
   return (
     <main className="error-screen">
-      <div className="brand-mark">E</div>
-      <h1>ERA is having trouble connecting</h1>
+      <SmartPayLogo size="lg" variant="light" />
+      <h1>SmartPay is having trouble connecting</h1>
       <p>{message}</p>
-      <button className="button button-primary" onClick={() => window.location.reload()}>Try again</button>
+      <button className="button button-primary" onClick={() => window.location.reload()}>
+        Try again
+      </button>
     </main>
   );
 }

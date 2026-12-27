@@ -1,110 +1,132 @@
 import {
-  ArrowLeftRight,
-  ChartNoAxesCombined,
   ChevronDown,
   Code2,
-  Coins,
   CreditCard,
-  Fingerprint,
-  GitCompareArrows,
-  KeyRound,
-  LayoutDashboard,
   Landmark,
+  LayoutDashboard,
   LogOut,
   Menu,
-  Settings,
-  ShieldAlert,
-  Webhook,
+  Plus,
   ReceiptText,
-  Receipt,
-  Users,
-  Undo2,
-  Globe2,
-  BriefcaseBusiness,
-  PlugZap,
-  Headphones,
-  Banknote,
-  TerminalSquare,
+  Settings,
+  ShieldCheck,
   X,
-  type LucideIcon
 } from "lucide-react";
-import { useState, type ReactNode } from "react";
-import { NavLink, Outlet, useLocation, useNavigate } from "react-router-dom";
-import { portalApi, type ApiScope } from "../../api";
+import { useMemo, useState, type ReactNode } from "react";
+import { Link, Outlet, useLocation, useNavigate } from "react-router-dom";
+import { portalApi, setActiveMerchantId, type ApiScope } from "../../api";
+import { signOutFromFirebase } from "../../lib/firebase";
 import { usePortalSession } from "../../session-context";
+import { ThemeToggleButton } from "../../theme-context";
+import { SmartPayLogo } from "../ui/SmartPayLogo";
+import { HeaderBalanceWidget } from "../wallet/HeaderBalanceWidget";
+import {
+  HierarchicalNav,
+  findActivePathLabel,
+  type NavGroupDefinition,
+} from "./HierarchicalNav";
 
-export type NavigationItem = {
+interface ScopedLeaf {
+  id: string;
   label: string;
   to: string;
-  icon: LucideIcon;
-  scope: ApiScope;
-  iconColor: string;
-  iconBg: string;
-};
-
-const iconTheme: Record<string, { color: string; bg: string }> = {
-  home: { color: "#15803d", bg: "#e7f5ee" },
-  accounts: { color: "#166534", bg: "#ecfdf5" },
-  transactions: { color: "#0d9488", bg: "#ccfbf1" },
-  "accept-payments": { color: "#15803d", bg: "#e7f5ee" },
-  refunds: { color: "#d97706", bg: "#fffbeb" },
-  "send-money": { color: "#2563eb", bg: "#eff6ff" },
-  transfers: { color: "#2563eb", bg: "#eff6ff" },
-  invoices: { color: "#7c3aed", bg: "#f5f3ff" },
-  international: { color: "#0891b2", bg: "#ecfeff" },
-  settlements: { color: "#7c3aed", bg: "#f5f3ff" },
-  customers: { color: "#0891b2", bg: "#ecfeff" },
-  reconciliation: { color: "#4f46e5", bg: "#eef2ff" },
-  disputes: { color: "#dc2626", bg: "#fef2f2" },
-  "financial-intelligence": { color: "#be185d", bg: "#fce7f3" },
-  "team-business": { color: "#1d4ed8", bg: "#dbeafe" },
-  integrations: { color: "#0ea5e9", bg: "#cffafe" },
-  "help-support": { color: "#0891b2", bg: "#ecfeff" },
-  webhooks: { color: "#0891b2", bg: "#ecfeff" },
-  "api-keys": { color: "#ca8a04", bg: "#fefce8" },
-  "developer-tools": { color: "#7c3aed", bg: "#f5f3ff" },
-  settings: { color: "#475569", bg: "#f1f5f9" },
-  "sign-in-activity": { color: "#db2777", bg: "#fce7f3" },
-  demo: { color: "#ea580c", bg: "#ffedd5" },
-  "request-access": { color: "#be123c", bg: "#fdf2f8" },
-};
-
-function NavIcon({ icon: Icon, isActive, color, bg }: { icon: LucideIcon; isActive: boolean; color: string; bg: string }) {
-  return (
-    <div
-      className={`nav-icon-badge ${isActive ? "nav-icon-active" : ""}`}
-      style={{ color, backgroundColor: bg }}
-      aria-hidden="true"
-    >
-      <Icon size={15} strokeWidth={2} />
-    </div>
-  );
+  scope?: ApiScope;
+  anyOf?: ApiScope[];
 }
 
-export const primaryNavigation: NavigationItem[] = [
-  { label: "Home", to: "/", icon: LayoutDashboard, scope: "payments:read", iconColor: "#15803d", iconBg: "#e7f5ee" },
-  { label: "Accounts", to: "/accounts", icon: Landmark, scope: "payments:read", iconColor: "#166534", iconBg: "#ecfdf5" },
-  { label: "Transactions", to: "/transactions", icon: Receipt, scope: "payments:read", iconColor: "#0d9488", iconBg: "#ccfbf1" },
-  { label: "Accept payments", to: "/accept-payments", icon: CreditCard, scope: "payments:read", iconColor: "#15803d", iconBg: "#e7f5ee" },
-  { label: "Refunds", to: "/refunds", icon: Undo2, scope: "refunds:read", iconColor: "#d97706", iconBg: "#fffbeb" },
-];
+interface ScopedGroup {
+  id: string;
+  label: string;
+  icon: NavGroupDefinition["icon"];
+  to?: string;
+  scope?: ApiScope;
+  children?: ScopedLeaf[];
+}
 
-export const moneyMovementNavigation: NavigationItem[] = [
-  { label: "Send money", to: "/send-money", icon: Banknote, scope: "transfers:write", iconColor: "#2563eb", iconBg: "#eff6ff" },
-  { label: "Transfers", to: "/transfers", icon: ArrowLeftRight, scope: "transfers:read", iconColor: "#2563eb", iconBg: "#eff6ff" },
-  { label: "Invoices", to: "/invoices", icon: ReceiptText, scope: "payments:read", iconColor: "#7c3aed", iconBg: "#f5f3ff" },
-  { label: "International", to: "/international", icon: Globe2, scope: "payments:read", iconColor: "#0891b2", iconBg: "#ecfeff" },
-  { label: "Settlements", to: "/settlements", icon: Coins, scope: "settlements:read", iconColor: "#7c3aed", iconBg: "#f5f3ff" },
-];
-
-export const operationsNavigation: NavigationItem[] = [
-  { label: "Customers", to: "/customers", icon: Users, scope: "payments:read", iconColor: "#0891b2", iconBg: "#ecfeff" },
-  { label: "Reconciliation", to: "/reconciliation", icon: GitCompareArrows, scope: "reconciliation:read", iconColor: "#4f46e5", iconBg: "#eef2ff" },
-  { label: "Disputes", to: "/disputes", icon: ShieldAlert, scope: "chargebacks:write", iconColor: "#dc2626", iconBg: "#fef2f2" },
-  { label: "Financial intelligence", to: "/financial-intelligence", icon: ChartNoAxesCombined, scope: "payments:read", iconColor: "#be185d", iconBg: "#fce7f3" },
-  { label: "Team & business", to: "/team", icon: BriefcaseBusiness, scope: "payments:read", iconColor: "#1d4ed8", iconBg: "#dbeafe" },
-  { label: "Integrations", to: "/integrations", icon: PlugZap, scope: "payments:read", iconColor: "#0ea5e9", iconBg: "#cffafe" },
-  { label: "Help & support", to: "/support", icon: Headphones, scope: "payments:read", iconColor: "#0891b2", iconBg: "#ecfeff" },
+export const merchantNavigationTree: ScopedGroup[] = [
+  {
+    id: "/",
+    label: "Overview",
+    icon: LayoutDashboard,
+    to: "/",
+    scope: "payments:read",
+  },
+  {
+    id: "payments-group",
+    label: "Payments",
+    icon: CreditCard,
+    children: [
+      { id: "/transactions", label: "Transactions", to: "/transactions", scope: "payments:read" },
+      { id: "/accept-payments", label: "Accept Payments", to: "/accept-payments", scope: "payments:read" },
+      { id: "/refunds", label: "Refunds", to: "/refunds", scope: "refunds:read" },
+      { id: "/disputes", label: "Disputes & Chargebacks", to: "/disputes", scope: "chargebacks:write" },
+      { id: "/routing", label: "Payment Methods & Routing", to: "/routing", scope: "payments:read" },
+    ],
+  },
+  {
+    id: "treasury-group",
+    label: "Treasury & Ledger",
+    icon: Landmark,
+    children: [
+      { id: "/wallets", label: "Wallets", to: "/wallets", scope: "payments:read" },
+      { id: "/wallets/recharge", label: "Recharge Wallet", to: "/wallets/recharge", scope: "payments:read" },
+      { id: "/wallets/transfers", label: "Transfer Hub", to: "/wallets/transfers", scope: "transfers:read" },
+      { id: "/wallets/beneficiaries", label: "Beneficiaries", to: "/wallets/beneficiaries", scope: "transfers:read" },
+      { id: "/accounts", label: "Accounts & Balances", to: "/accounts", scope: "payments:read" },
+      { id: "/ledger", label: "Double-Entry Journal", to: "/ledger", scope: "payments:read" },
+      { id: "/transfers", label: "Legacy Payouts", to: "/transfers", scope: "transfers:read" },
+      { id: "/settlements", label: "Settlements", to: "/settlements", scope: "settlements:read" },
+      { id: "/reconciliation", label: "Reconciliation", to: "/reconciliation", scope: "reconciliation:read" },
+      { id: "/international", label: "International & FX", to: "/international", scope: "payments:read" },
+    ],
+  },
+  {
+    id: "billing-group",
+    label: "Billing & Customers",
+    icon: ReceiptText,
+    children: [
+      { id: "/customers", label: "Customers", to: "/customers", scope: "payments:read" },
+      { id: "/invoices", label: "Invoices", to: "/invoices", scope: "payments:read" },
+      { id: "/subscriptions", label: "Subscriptions & Recurring", to: "/subscriptions", scope: "payments:read" },
+      { id: "/tax-receipts", label: "Tax & Receipts", to: "/tax-receipts", scope: "payments:read" },
+      { id: "/financial-intelligence", label: "Financial Intelligence", to: "/financial-intelligence", scope: "payments:read" },
+    ],
+  },
+  {
+    id: "risk-group",
+    label: "Risk & Governance",
+    icon: ShieldCheck,
+    children: [
+      { id: "/risk", label: "Risk & Fraud Engine", to: "/risk", scope: "risk:read" },
+      { id: "/risk-reviews", label: "Review Queue", to: "/risk-reviews", scope: "risk:read" },
+      { id: "/approvals", label: "Approval Workflows", to: "/approvals", scope: "approvals:read" },
+      { id: "/team", label: "Team & Roles", to: "/team", scope: "team:read" },
+      { id: "/security", label: "Sign-in & Audit Activity", to: "/security" },
+    ],
+  },
+  {
+    id: "developers-group",
+    label: "Developers",
+    icon: Code2,
+    children: [
+      { id: "/developers", label: "Developer Overview", to: "/developers", anyOf: ["api_keys:read", "webhooks:read"] },
+      { id: "/api-keys", label: "API Keys", to: "/api-keys", scope: "api_keys:read" },
+      { id: "/webhooks", label: "Webhooks & Deliveries", to: "/webhooks", scope: "webhooks:read" },
+      { id: "/developer", label: "API Sandbox Explorer", to: "/developer", anyOf: ["api_keys:read", "webhooks:read"] },
+    ],
+  },
+  {
+    id: "settings-group",
+    label: "Settings",
+    icon: Settings,
+    children: [
+      { id: "/business-profile", label: "Business Profile & KYB", to: "/business-profile" },
+      { id: "/settings", label: "Refund & Risk Policies", to: "/settings", anyOf: ["policies:read", "policies:write"] },
+      { id: "/security-settings", label: "Security & Passkeys", to: "/security-settings" },
+      { id: "/integrations", label: "Integrations", to: "/integrations", scope: "payments:read" },
+      { id: "/support", label: "Help & Support", to: "/support", scope: "payments:read" },
+    ],
+  },
 ];
 
 export default function AppLayout(): ReactNode {
@@ -116,45 +138,63 @@ export default function AppLayout(): ReactNode {
   const navigate = useNavigate();
   const location = useLocation();
   const merchant = session.memberships.find((item) => item.merchantId === session.selectedMerchantId);
-  const canReadApiKeys = session.scopes.includes("api_keys:read");
-  const canReadWebhooks = session.scopes.includes("webhooks:read");
-  const canReadPolicies = session.scopes.includes("policies:read") || session.scopes.includes("policies:write");
-  const currentPage = [
-    ...primaryNavigation,
-    ...moneyMovementNavigation,
-    ...operationsNavigation,
-    { label: "Webhooks", to: "/webhooks", icon: Webhook, scope: "webhooks:read" as ApiScope, iconColor: "#0891b2", iconBg: "#ecfeff" },
-    { label: "API keys", to: "/api-keys", icon: KeyRound, scope: "api_keys:read" as ApiScope, iconColor: "#ca8a04", iconBg: "#fefce8" },
-    { label: "Developer tools", to: "/developer", icon: TerminalSquare, scope: "api_keys:read" as ApiScope, iconColor: "#7c3aed", iconBg: "#f5f3ff" },
-    { label: "Settings", to: "/settings", icon: Settings, scope: "policies:read" as ApiScope, iconColor: "#475569", iconBg: "#f1f5f9" },
-    { label: "Sign-in activity", to: "/security", icon: Fingerprint, scope: "payments:read" as ApiScope, iconColor: "#db2777", iconBg: "#fce7f3" },
-  ].find((item) => item.to === location.pathname)?.label ?? "Workspace";
+
+  const visibleGroups: NavGroupDefinition[] = useMemo(() => {
+    const canView = (item: { scope?: ApiScope; anyOf?: ApiScope[] }) => {
+      if (item.scope) return session.scopes.includes(item.scope);
+      if (item.anyOf) return item.anyOf.some((s) => session.scopes.includes(s));
+      return true;
+    };
+
+    const result: NavGroupDefinition[] = [];
+    for (const group of merchantNavigationTree) {
+      if (!group.children) {
+        if (canView(group)) {
+          result.push({
+            id: group.id,
+            label: group.label,
+            icon: group.icon,
+            to: group.to,
+          });
+        }
+        continue;
+      }
+      const filteredChildren = group.children.filter(canView);
+      if (filteredChildren.length === 0) continue;
+      result.push({
+        id: group.id,
+        label: group.label,
+        icon: group.icon,
+        children: filteredChildren.map((child) => ({
+          id: child.id,
+          label: child.label,
+          to: child.to,
+        })),
+      });
+    }
+    return result;
+  }, [session.scopes]);
+
+  const activeId = useMemo(() => {
+    const path = location.pathname;
+    if (path.startsWith("/transactions/")) return "/transactions";
+    if (path.startsWith("/settlements/")) return "/settlements";
+    if (path === "/send-money") return "/transfers";
+    return path;
+  }, [location.pathname]);
+
+  const breadcrumb = findActivePathLabel(visibleGroups, activeId);
 
   async function handleLogout() {
     try {
-      await portalApi.logout(session.csrfToken);
-      navigate("/login", { replace: true });
+      setActiveMerchantId(null);
+      await signOutFromFirebase().catch(() => {});
+      await portalApi.logout(session.csrfToken).catch(() => {});
+      navigate("/", { replace: true });
       window.location.reload();
     } catch (error) {
       setLogoutError(error instanceof Error ? error.message : "Sign-out failed");
     }
-  }
-
-  function renderNavItem(item: NavigationItem) {
-    const theme = iconTheme[item.to === "/" ? "home" : item.to.replace(/^\//, "").replace(/\//g, "-")] ?? { color: item.iconColor, bg: item.iconBg };
-    const isActive = location.pathname === item.to || (item.to === "/" && location.pathname === "/");
-    return (
-      <NavLink
-        key={item.to}
-        to={item.to}
-        end={item.to === "/"}
-        className={({ isActive: active }) => `nav-link ${active ? "nav-link-active" : ""}`}
-        onClick={() => setMobileOpen(false)}
-      >
-        <NavIcon icon={item.icon} isActive={isActive} color={theme.color} bg={theme.bg} />
-        <span>{item.label}</span>
-      </NavLink>
-    );
   }
 
   return (
@@ -166,15 +206,16 @@ export default function AppLayout(): ReactNode {
           onClick={() => setMobileOpen(false)}
         />
       )}
-      <aside className={`sidebar ${mobileOpen ? "sidebar-open" : ""}`} aria-label="ERA Merchant Portal">
+      <aside className={`sidebar ${mobileOpen ? "sidebar-open" : ""}`} aria-label="SmartPay Merchant Portal">
         <div className="sidebar-brand">
-          <div className="brand-mark" aria-hidden="true">E</div>
-          <span>ERA</span>
-          <span className="brand-label">BUSINESS</span>
+          <Link to="/" onClick={() => setMobileOpen(false)}>
+            <SmartPayLogo size="sm" variant="dark" />
+          </Link>
           <button className="mobile-close" aria-label="Close navigation" onClick={() => setMobileOpen(false)}>
             <X size={18} />
           </button>
         </div>
+
         <div className="merchant-switcher-wrap">
           <button
             className="merchant-switcher"
@@ -183,12 +224,14 @@ export default function AppLayout(): ReactNode {
             aria-expanded={session.memberships.length > 1 ? merchantMenuOpen : undefined}
             aria-haspopup={session.memberships.length > 1 ? "menu" : undefined}
           >
-            <span className="merchant-avatar" aria-hidden="true">{merchant?.merchantName.slice(0, 1).toUpperCase() ?? "M"}</span>
-            <span className="merchant-switcher-text">
-              <strong>{merchant?.merchantName ?? "Your business"}</strong>
-              <small>Merchant account</small>
+            <span className="merchant-avatar" aria-hidden="true">
+              {merchant?.merchantName.slice(0, 1).toUpperCase() ?? "S"}
             </span>
-            <ChevronDown size={16} aria-hidden="true" />
+            <span className="merchant-switcher-text">
+              <strong>{merchant?.merchantName ?? "SmartPay Merchant"}</strong>
+              <small>Merchant workspace</small>
+            </span>
+            {session.memberships.length > 1 ? <ChevronDown size={15} aria-hidden="true" /> : null}
           </button>
           {merchantMenuOpen && session.memberships.length > 1 && (
             <div className="merchant-menu" role="menu">
@@ -199,9 +242,13 @@ export default function AppLayout(): ReactNode {
                   onClick={async () => {
                     try {
                       await portalApi.selectMerchant(membership.merchantId, session.csrfToken);
+                      setActiveMerchantId(membership.merchantId);
+                      setMerchantMenuOpen(false);
                       window.location.reload();
                     } catch (error) {
-                      setMerchantSwitchError(error instanceof Error ? error.message : "Merchant selection failed");
+                      setMerchantSwitchError(
+                        error instanceof Error ? error.message : "Merchant selection failed"
+                      );
                     }
                   }}
                 >
@@ -211,81 +258,90 @@ export default function AppLayout(): ReactNode {
             </div>
           )}
         </div>
-        <nav className="main-nav" aria-label="Main navigation">
-          <div className="nav-section-label">BUSINESS</div>
-          {primaryNavigation.filter((item) => session.scopes.includes(item.scope)).map(renderNavItem)}
-          {moneyMovementNavigation.some((item) => session.scopes.includes(item.scope)) && <div className="nav-section-label nav-section-spaced">MONEY MOVEMENT</div>}
-          {moneyMovementNavigation.filter((item) => session.scopes.includes(item.scope)).map(renderNavItem)}
-          {operationsNavigation.some((item) => session.scopes.includes(item.scope)) && <div className="nav-section-label nav-section-spaced">OPERATIONS</div>}
-          {operationsNavigation.filter((item) => session.scopes.includes(item.scope)).map(renderNavItem)}
-          {(canReadApiKeys || canReadWebhooks) && <div className="nav-section-label nav-section-spaced">DEVELOPERS</div>}
-          {canReadWebhooks && renderNavItem({ label: "Webhooks", to: "/webhooks", icon: Webhook, scope: "webhooks:read" as ApiScope, iconColor: "#0891b2", iconBg: "#ecfeff" })}
-          {(canReadApiKeys || canReadWebhooks) && (
-            <>
-              <NavLink to="/developers" className={({ isActive }) => `nav-link ${isActive ? "nav-link-active" : ""}`} onClick={() => setMobileOpen(false)}>
-                <NavIcon icon={Code2} isActive={location.pathname === "/developers"} color="#7c3aed" bg="#f5f3ff" />
-                <span>ERA Developers</span>
-              </NavLink>
-              <NavLink to="/developer" className={({ isActive }) => `nav-link ${isActive ? "nav-link-active" : ""}`} onClick={() => setMobileOpen(false)}>
-                <NavIcon icon={KeyRound} isActive={location.pathname === "/developer"} color="#7c3aed" bg="#f5f3ff" />
-                <span>Developer tools</span>
-              </NavLink>
-            </>
-          )}
-          {canReadApiKeys && (
-            <NavLink to="/api-keys" className={({ isActive }) => `nav-link ${isActive ? "nav-link-active" : ""}`} onClick={() => setMobileOpen(false)}>
-              <NavIcon icon={KeyRound} isActive={location.pathname === "/api-keys"} color="#ca8a04" bg="#fefce8" />
-              <span>API keys</span>
-            </NavLink>
-          )}
-        </nav>
+
+        <HierarchicalNav
+          groups={visibleGroups}
+          activeId={activeId}
+          ariaLabel="Merchant navigation"
+          defaultExpandedIds={["payments-group", "treasury-group"]}
+          onSelect={(item) => {
+            if (item.to) {
+              navigate(item.to);
+              setMobileOpen(false);
+            }
+          }}
+        />
+
         <div className="sidebar-bottom">
-          <div className="nav-section-label">ACCOUNT</div>
-          <NavLink to="/security" className={({ isActive }) => `nav-link ${isActive ? "nav-link-active" : ""}`} onClick={() => setMobileOpen(false)}>
-            <NavIcon icon={Fingerprint} isActive={location.pathname === "/security"} color="#db2777" bg="#fce7f3" />
-            <span>Sign-in activity</span>
-          </NavLink>
-          {canReadPolicies && (
-            <>
-              <NavLink to="/settings" className={({ isActive }) => `nav-link ${isActive ? "nav-link-active" : ""}`} onClick={() => setMobileOpen(false)}>
-                <NavIcon icon={Settings} isActive={location.pathname === "/settings"} color="#475569" bg="#f1f5f9" />
-                <span>Settings</span>
-              </NavLink>
-            </>
-          )}
           <div className="sidebar-divider" />
           <div className="profile-row">
-            <div className="profile-avatar" aria-hidden="true">{session.user.displayName.slice(0, 1).toUpperCase()}</div>
-            <div className="profile-info"><strong>{session.user.displayName}</strong><small>{session.user.email}</small></div>
-            <button className="icon-button" title="Sign out" aria-label="Sign out" onClick={() => void handleLogout()}>
+            <div className="profile-avatar" aria-hidden="true">
+              {session.user.displayName.slice(0, 1).toUpperCase()}
+            </div>
+            <div className="profile-info">
+              <strong>{session.user.displayName}</strong>
+              <small>{session.user.email}</small>
+            </div>
+            <button
+              className="icon-button"
+              title="Sign out"
+              aria-label="Sign out"
+              onClick={() => void handleLogout()}
+            >
               <LogOut size={16} />
             </button>
           </div>
         </div>
       </aside>
+
       <main className="main-area">
         <header className="topbar">
-          <button className="mobile-menu" aria-label="Open navigation" onClick={() => setMobileOpen(true)}>
-            <Menu size={20} />
-          </button>
-          <nav className="breadcrumb" aria-label="Breadcrumb">
-            <span>ERA Business</span>
-            <span className="breadcrumb-separator" aria-hidden="true">/</span>
-            <strong>{currentPage}</strong>
-          </nav>
+          <div className="flex min-w-0 items-center gap-3">
+            <button
+              className="mobile-menu"
+              aria-label="Open navigation"
+              onClick={() => setMobileOpen(true)}
+            >
+              <Menu size={20} />
+            </button>
+            <nav className="breadcrumb" aria-label="Breadcrumb">
+              <span className="hidden sm:inline">SmartPay</span>
+              {breadcrumb.groupLabel && (
+                <>
+                  <span className="breadcrumb-separator hidden sm:inline" aria-hidden="true">/</span>
+                  <span className="hidden md:inline">{breadcrumb.groupLabel}</span>
+                </>
+              )}
+              <span className="breadcrumb-separator hidden sm:inline" aria-hidden="true">/</span>
+              <strong>{breadcrumb.itemLabel}</strong>
+            </nav>
+          </div>
+
           <div className="topbar-right">
-            <span className={`environment-badge environment-${session.environment}`}>
-              {session.environment !== "unknown" && <span aria-hidden="true" />}
-              {session.environment === "unknown" ? "ENVIRONMENT NOT SET" : session.environment.toUpperCase()}
+            <span
+              className={`environment-label hidden lg:inline ${
+                session.environment === "live" ? "environment-label-live" : ""
+              }`}
+            >
+              {session.environment === "unknown" ? "Sandbox" : session.environment}
             </span>
-            <div className="topbar-avatar" aria-label={session.user.displayName}>
-              {session.user.displayName.slice(0, 1).toUpperCase()}
-            </div>
+            <HeaderBalanceWidget />
+            <ThemeToggleButton className="h-8 w-8 rounded-[5px]" />
+            <Link
+              to="/accept-payments"
+              className="inline-flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-[5px] bg-[#059669] px-3 text-[12px] font-semibold text-white transition hover:bg-[#047857]"
+            >
+              <Plus size={14} strokeWidth={2.4} />
+              <span>New payment</span>
+            </Link>
           </div>
         </header>
+
         <div className="page-content">
           {logoutError && <div className="notice notice-error page-alert" role="alert">{logoutError}</div>}
-          {merchantSwitchError && <div className="notice notice-error page-alert" role="alert">{merchantSwitchError}</div>}
+          {merchantSwitchError && (
+            <div className="notice notice-error page-alert" role="alert">{merchantSwitchError}</div>
+          )}
           <Outlet />
         </div>
       </main>

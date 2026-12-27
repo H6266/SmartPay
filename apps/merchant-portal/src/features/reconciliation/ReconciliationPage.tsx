@@ -33,7 +33,7 @@ export default function ReconciliationPage() {
   function submitReconciliation(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!transactionId.trim()) {
-      setInputError("Enter the ERA transaction reference.");
+      setInputError("Enter the SmartPay transaction reference.");
       return;
     }
     setInputError(null);
@@ -46,13 +46,13 @@ export default function ReconciliationPage() {
       <PageHeader
         eyebrow="WORKSPACE"
         title="Reconciliation"
-        description="Verify a transaction with its configured payment integration and compare the response with ERA’s record."
+        description="Verify a transaction with its configured payment integration and compare the response with SmartPay’s record."
       />
       <div className="notice notice-info refund-note">
         <div className="notice-icon"><GitCompareArrows size={17} /></div>
         <div>
           <strong>Configured integration check</strong>
-          <p>ERA requests the transaction’s status, amount, currency, and provider reference from its configured provider. A provider response is evidence about that payment, not confirmation of a merchant payout.</p>
+          <p>SmartPay requests the transaction’s status, amount, currency, and provider reference from its configured provider. A provider response is evidence about that payment, not confirmation of a merchant payout.</p>
         </div>
       </div>
       {!canWrite && (
@@ -63,11 +63,11 @@ export default function ReconciliationPage() {
       {canWrite && (
         <form className="form-panel reconciliation-form" onSubmit={submitReconciliation}>
           <div className="form-panel-heading">
-            <div><h2>Verify a transaction</h2><p>ERA records the provider source, reference, and time for each verification.</p></div>
+            <div><h2>Verify a transaction</h2><p>SmartPay records the provider source, reference, and time for each verification.</p></div>
           </div>
           <div className="reconciliation-fields">
             <label className="filter-control">
-              <span>ERA transaction reference</span>
+              <span>SmartPay transaction reference</span>
               <input
                 className="text-input"
                 value={transactionId}
@@ -95,7 +95,7 @@ export default function ReconciliationPage() {
           </div>
           <div className="reconciliation-comparison">
             <div>
-              <h3>ERA record</h3>
+              <h3>SmartPay record</h3>
               <p>Status <strong>{record.expectedStatus?.replaceAll("_", " ") || "Not available"}</strong></p>
               <p>Amount <strong>{record.expectedAmount === null ? "Not available" : formatMinorUnits(String(record.expectedAmount))}</strong> {record.currency || ""} minor units</p>
               <p>Provider reference <strong>{record.expectedProviderRef || "Not recorded"}</strong></p>
@@ -115,12 +115,12 @@ export default function ReconciliationPage() {
           )}
           {record.status === "pending_evidence" && (
             <div className="notice notice-info" role="status">
-              <div><strong>Evidence needs review</strong><p>ERA could not obtain or compare all required provider values. This record is not marked matched.</p></div>
+              <div><strong>Evidence needs review</strong><p>SmartPay could not obtain or compare all required provider values. This record is not marked matched.</p></div>
             </div>
           )}
           {record.status === "matched" && (
             <div className="notice notice-info" role="status">
-              <div><strong>Transaction values matched</strong><p>The configured integration returned matching values. This does not confirm that ERA paid out funds to the merchant.</p></div>
+              <div><strong>Transaction values matched</strong><p>The configured integration returned matching values. This does not confirm that SmartPay paid out funds to the merchant.</p></div>
             </div>
           )}
         </section>

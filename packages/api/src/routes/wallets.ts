@@ -13,7 +13,7 @@ import { getAuthContext, requireAuth, requireScope } from "../lib/auth.js";
 import { buildPlatform } from "../lib/di.js";
 import { apiError, apiResponse } from "../middleware/api-response.js";
 
-const router = Router();
+const router: Router = Router();
 const { authPool, walletRepo } = buildPlatform();
 
 const WalletCreateSchema = z.discriminatedUnion("ownerType", [

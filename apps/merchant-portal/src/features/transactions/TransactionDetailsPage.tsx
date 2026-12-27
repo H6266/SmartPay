@@ -78,8 +78,8 @@ export default function TransactionDetailsPage() {
     }
     if (refundOutcome === "provider") return;
     const confirmation = refundOutcome === "transport"
-      ? "The first request may have reached ERA. Check its status using the same idempotency key?"
-      : `Submit a refund for ${amount} ${transaction.currency} minor units? ERA will not automatically retry this request.`;
+      ? "The first request may have reached SmartPay. Check its status using the same idempotency key?"
+      : `Submit a refund for ${amount} ${transaction.currency} minor units? SmartPay will not automatically retry this request.`;
     if (!window.confirm(confirmation)) {
       return;
     }
@@ -152,25 +152,25 @@ export default function TransactionDetailsPage() {
                     {refundOutcome === "provider"
                       ? "The refund outcome is unresolved. Do not retry; verify the provider status before taking further action."
                       : refundOutcome === "transport"
-                        ? "ERA could not confirm the response. You may manually check the same request; the original amount and idempotency key are retained."
+                        ? "SmartPay could not confirm the response. You may manually check the same request; the original amount and idempotency key are retained."
                         : refundMutation.error.message}
                   </div>}
                 </form>
               )}
-            {transaction.reservedRefundAmountMinor !== "0" && <div className="notice notice-error unresolved-refund-note" role="alert"><div><strong>Another refund requires verification</strong><p>ERA has reserved this amount because it could not confirm the provider result. New refunds are blocked until the outcome is resolved.</p></div></div>}
+            {transaction.reservedRefundAmountMinor !== "0" && <div className="notice notice-error unresolved-refund-note" role="alert"><div><strong>Another refund requires verification</strong><p>SmartPay has reserved this amount because it could not confirm the provider result. New refunds are blocked until the outcome is resolved.</p></div></div>}
           </section>
           <section className="data-card detail-reference-card">
-            <div className="data-card-heading"><div><h2>References</h2><p>ERA and provider references are kept separate.</p></div><ExternalLink size={16} /></div>
-            <div className="reference-row"><span>ERA reference</span><code>{transaction.id}</code></div>
+            <div className="data-card-heading"><div><h2>References</h2><p>SmartPay and provider references are kept separate.</p></div><ExternalLink size={16} /></div>
+            <div className="reference-row"><span>SmartPay reference</span><code>{transaction.id}</code></div>
             <div className="reference-row"><span>Provider reference</span><code>{transaction.providerReference ?? "Not recorded"}</code></div>
           </section>
           <section className="data-card detail-timeline-card">
-            <div className="data-card-heading"><div><h2>Recorded milestones</h2><p>Current transaction timestamps from ERA.</p></div><Clock3 size={16} /></div>
+            <div className="data-card-heading"><div><h2>Recorded milestones</h2><p>Current transaction timestamps from SmartPay.</p></div><Clock3 size={16} /></div>
             <div className="milestone-list">
               <div><span className="milestone-dot" /><span><strong>Created</strong><small>{formatDate(transaction.createdAt)}</small></span></div>
               <div><span className={transaction.authorizedAt ? "milestone-dot" : "milestone-dot milestone-muted"} /><span><strong>Authorized</strong><small>{formatDate(transaction.authorizedAt)}</small></span></div>
               <div><span className={transaction.capturedAt ? "milestone-dot" : "milestone-dot milestone-muted"} /><span><strong>Captured</strong><small>{formatDate(transaction.capturedAt)}</small></span></div>
-              <div><span className={transaction.settledAt ? "milestone-dot" : "milestone-dot milestone-muted"} /><span><strong>Settled in ERA</strong><small>{formatDate(transaction.settledAt)}</small></span></div>
+              <div><span className={transaction.settledAt ? "milestone-dot" : "milestone-dot milestone-muted"} /><span><strong>Settled in SmartPay</strong><small>{formatDate(transaction.settledAt)}</small></span></div>
             </div>
           </section>
           <div className="notice notice-info detail-history-note">

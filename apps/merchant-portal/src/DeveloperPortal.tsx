@@ -15,7 +15,7 @@ export default function DeveloperPortal() {
       checks: Record<string, string>;
     };
     if (!response.ok && readiness.status !== "not_ready") {
-      throw new Error(`ERA readiness returned ${response.status}`);
+      throw new Error(`SmartPay readiness returned ${response.status}`);
     }
     return readiness;
   }, retry: false });
@@ -29,7 +29,7 @@ export default function DeveloperPortal() {
     <div className="developer-shell">
       <aside className="developer-sidebar">
         <Link className="developer-brand" to="/">
-          <span className="brand-mark">E</span><strong>ERA</strong><small>DEVELOPERS</small>
+          <span className="brand-mark">S</span><strong>SmartPay</strong><small>DEVELOPERS</small>
         </Link>
         <nav aria-label="Developer navigation">
           <Link className="developer-nav-active" to="/developers"><Activity size={16} /> Overview</Link>
@@ -38,7 +38,7 @@ export default function DeveloperPortal() {
           <a href="https://github.com/H6266/Era/blob/main/docs/openapi.yaml" target="_blank" rel="noreferrer"><BookOpen size={16} /> API reference</a>
           <Link to="/checkout/demo"><Braces size={16} /> Checkout preview</Link>
         </nav>
-        <Link className="developer-business-link" to="/"><ArrowLeft size={15} /> Back to ERA Business</Link>
+        <Link className="developer-business-link" to="/"><ArrowLeft size={15} /> Back to SmartPay Business</Link>
       </aside>
       <main className="developer-main">
         <header className="developer-topbar"><div><span>Developer workspace</span><strong>{environmentLabel}</strong></div><span className="developer-session">{session.user.email}</span></header>
@@ -48,7 +48,7 @@ export default function DeveloperPortal() {
             <article><span>Environment</span><strong>{environmentLabel}</strong><small>Merchant session</small></article>
             <article><span>API keys</span><strong>{canReadKeys ? "Available" : "Restricted"}</strong><small>Scoped access</small></article>
             <article><span>Webhooks</span><strong>{canReadWebhooks ? "Available" : "Restricted"}</strong><small>Event delivery</small></article>
-            <article><span>ERA service</span><strong>{readinessQuery.isPending ? "Checking" : readinessQuery.isError ? "Unavailable" : readinessQuery.data?.status === "ready" ? "Ready" : "Not ready"}</strong><small>{readinessQuery.data
+            <article><span>SmartPay service</span><strong>{readinessQuery.isPending ? "Checking" : readinessQuery.isError ? "Unavailable" : readinessQuery.data?.status === "ready" ? "Ready" : "Not ready"}</strong><small>{readinessQuery.data
               ? Object.entries(readinessQuery.data.checks).map(([name, status]) => `${name}: ${status}`).join(" · ") || "No dependency checks returned"
               : "API dependency readiness"}</small></article>
           </section>

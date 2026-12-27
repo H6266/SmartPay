@@ -83,7 +83,7 @@ import {
 } from "../lib/auth.js";
 import { apiResponse, apiError, type ErrorCode, type ApiMeta } from "../middleware/api-response.js";
 
-const router = Router();
+const router: Router = Router();
 
 /* ------------------------------------------------------------------ */
 /* Platform DI                                                        */

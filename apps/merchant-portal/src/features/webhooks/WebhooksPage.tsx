@@ -116,14 +116,14 @@ export default function WebhooksPage() {
 
       <div className="notice notice-info key-security-note">
         <div className="notice-icon"><Shield size={17} /></div>
-        <div><strong>Verify every incoming event</strong><p>Use your endpoint signing secret to validate ERA webhook signatures. Never expose the secret in client-side code or logs.</p></div>
+        <div><strong>Verify every incoming event</strong><p>Use your endpoint signing secret to validate SmartPay webhook signatures. Never expose the secret in client-side code or logs.</p></div>
       </div>
 
       {operationError && <div className="notice notice-error" role="alert">{operationError.message}</div>}
 
       {formOpen && canWrite && (
         <form className="form-panel" onSubmit={handleSubmit((values) => createMutation.mutate(values))}>
-          <div className="form-panel-heading"><div><h2>New webhook endpoint</h2><p>ERA will deliver only the event types you select.</p></div></div>
+          <div className="form-panel-heading"><div><h2>New webhook endpoint</h2><p>SmartPay will deliver only the event types you select.</p></div></div>
           <label className="field-label" htmlFor="webhook-url">HTTPS endpoint URL</label>
           <input id="webhook-url" className="text-input" type="url" inputMode="url" placeholder="https://api.example.com/era/events" {...register("url")} />
           {errors.url && <span className="field-error">{errors.url.message}</span>}
@@ -136,7 +136,7 @@ export default function WebhooksPage() {
               {webhookEvents.map((event) => (
                 <label key={event} className="scope-option">
                   <input type="checkbox" value={event} {...register("events")} />
-                  <span><strong>{event}</strong><small>ERA event</small></span>
+                  <span><strong>{event}</strong><small>SmartPay event</small></span>
                 </label>
               ))}
             </div>
@@ -151,7 +151,7 @@ export default function WebhooksPage() {
         {endpointsQuery.isPending && <div className="table-state">Loading webhook endpoints…</div>}
         {endpointsQuery.isError && <div className="table-state table-error" role="alert">{endpointsQuery.error.message}</div>}
         {endpointsQuery.data && endpointsQuery.data.length === 0 && (
-          <div className="empty-feature"><div className="empty-icon"><Webhook size={20} /></div><strong>No webhook endpoints</strong><p>Create an endpoint to receive selected ERA events.</p></div>
+          <div className="empty-feature"><div className="empty-icon"><Webhook size={20} /></div><strong>No webhook endpoints</strong><p>Create an endpoint to receive selected SmartPay events.</p></div>
         )}
         {endpointsQuery.data && endpointsQuery.data.length > 0 && (
           <div className="endpoint-list">
@@ -213,7 +213,7 @@ export default function WebhooksPage() {
         </section>
       )}
 
-      <div className="page-note"><Activity size={14} /> Delivery states shown here are returned by ERA; replay requests are never automatically retried.</div>
+      <div className="page-note"><Activity size={14} /> Delivery states shown here are returned by SmartPay; replay requests are never automatically retried.</div>
     </div>
   );
 }

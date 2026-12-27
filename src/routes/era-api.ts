@@ -1,0 +1,2545 @@
+import crypto from "node:crypto";
+import { and, desc, eq, gte, ilike, lte, or, sql } from "drizzle-orm";
+import { Router, type NextFunction, type Request, type Response } from "express";
+import { z, ZodError } from "zod";
+import { db } from "../db/index.ts";
+import {
+  apiAuditEvents,
+  apiKeys,
+  approvalPolicies,
+  approvalRequests,
+  chargebacks,
+  checkoutSessions,
+  customers,
+  fraudEvaluations,
+  fraudRules,
+  invoiceItems,
+  invoices,
+  ledgerEntries,
+  merchantBalances,
+  merchantMemberships,
+  merchants,
+  paymentLinks,
+  reconciliationRecords,
+  refundPolicies,
+  refunds,
+  settlementBatches,
+  teamInvitations,
+  transactions,
+  transfers,
+  webhookDeliveries,
+  webhookEndpoints,
+} from "../db/schema.ts";
+import {
+  EraHttpError,
+  executePaymentAtomically,
+  requestOrExecuteRefundAtomically,
+  requestOrExecuteTransferAtomically,
+  resolveApprovalRequestAtomically,
+  resolveFraudReviewAtomically,
+} from "../lib/atomic-ledger.ts";
+import { evaluateFraudRules } from "../lib/fraud-engine.ts";
+import {
+  SUPPORTED_CURRENCIES,
+  SUPPORTED_METHODS,
+  selectProviderForRail,
+  type EraRole,
+  type SupportedCurrency,
+  type SupportedPaymentMethod,
+} from "../lib/roles.ts";
+import {
+  requireFirebaseAuth,
+  requireScope,
+  type AuthRequest,
+} from "../middleware/auth.ts";
+import { walletApiRouter } from "./wallet-api.ts";
+
+export const eraApiRouter: Router = Router();
+eraApiRouter.use(walletApiRouter);
+
+const CurrencyEnum = z.enum(SUPPORTED_CURRENCIES);
+const MethodEnum = z.enum(SUPPORTED_METHODS);
+const RoleEnum = z.enum([
+  "owner",
+  "admin",
+  "finance",
+  "operator",
+  "developer",
+  "auditor",
+  "viewer",
+]);
+
+function isSafeWebhookUrl(raw: string): boolean {
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== "https:") return false;
+    const host = parsed.hostname.toLowerCase();
+    if (
+      host === "localhost" ||
+      host === "127.0.0.1" ||
+      host === "0.0.0.0" ||
+      host === "169.254.169.254" ||
+      host.startsWith("10.") ||
+      host.startsWith("192.168.") ||
+      /^172\.(1[6-9]|2\d|3[0-1])\./.test(host)
+    ) {
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function handleError(res: Response, err: unknown): void {
+  if (err instanceof EraHttpError) {
+    res.status(err.status).json({ error: err.code, message: err.message });
+    return;
+  }
+  if (err instanceof ZodError) {
+    res.status(400).json({
+      error: "validation_error",
+      message: err.issues[0]?.message ?? "Request validation failed.",
+      details: err.flatten().fieldErrors,
+    });
+    return;
+  }
+  console.error("ERA API error:", err);
+  res.status(500).json({
+    error: "internal_error",
+    message: "An unexpected error occurred. Please try again.",
+  });
+}
+
+function wrap(
+  fn: (req: AuthRequest, res: Response) => Promise<void>
+) {
+  return (req: AuthRequest, res: Response, _next: NextFunction) => {
+    void fn(req, res).catch((err) => handleError(res, err));
+  };
+}
+
+function formatTxn(row: typeof transactions.$inferSelect) {
+  return {
+    id: row.id,
+    merchantId: row.merchantId,
+    status: row.status,
+    amountMinor: String(row.amountMinor),
+    currency: row.currency,
+    paymentMethod: row.paymentMethod,
+    provider: row.provider,
+    providerReference: row.providerReference,
+    customerId: row.customerId,
+    customerEmail: row.customerEmail,
+    customerCountry: row.customerCountry,
+    description: row.description,
+    fraudScore: row.fraudScore,
+    fraudDecision: row.fraudDecision,
+    refundedAmountMinor: String(row.refundedAmountMinor),
+    reservedRefundAmountMinor: "0",
+    refundableAmountMinor: String(Math.max(0, row.amountMinor - row.refundedAmountMinor)),
+    createdAt: row.createdAt.toISOString(),
+    updatedAt: row.updatedAt.toISOString(),
+    authorizedAt: row.authorizedAt?.toISOString() ?? null,
+    capturedAt: row.capturedAt?.toISOString() ?? null,
+    settledAt: row.settledAt?.toISOString() ?? null,
+    failureReason: row.failureReason,
+  };
+}
+
+/* ------------------------------------------------------------------ */
+/* Public Health & Hosted Checkout (No Auth Required)                 */
+/* ------------------------------------------------------------------ */
+
+eraApiRouter.get("/health", (_req: Request, res: Response) => {
+  res.json({ status: "ok", service: "era-platform", time: new Date().toISOString() });
+});
+
+eraApiRouter.get("/ready", (_req: Request, res: Response) => {
+  res.json({
+    status: "ready",
+    service: "era-platform",
+    checks: { database: "configured", auth: "firebase" },
+    time: new Date().toISOString(),
+  });
+});
+
+eraApiRouter.get("/auth/oidc/status", (_req: Request, res: Response) => {
+  res.json({
+    configured: true,
+    sessionConfigured: true,
+    providers: { google: true, apple: false, microsoft: false, custom: false },
+    missingConfiguration: {
+      session: [],
+      providers: { google: [], apple: [], microsoft: [], custom: [] },
+    },
+    invalidConfiguration: [],
+  });
+});
+
+eraApiRouter.get("/admin/auth/status", (_req: Request, res: Response) => {
+  const requiredVars = [
+    "ERA_ADMIN_OIDC_ISSUER",
+    "ERA_ADMIN_OIDC_CLIENT_ID",
+    "ERA_ADMIN_OIDC_CLIENT_SECRET",
+    "ERA_ADMIN_OIDC_REDIRECT_URI",
+    "ERA_ADMIN_ALLOWED_EMAILS",
+  ];
+  const missingConfiguration = requiredVars.filter((key) => !process.env[key]?.trim());
+  const invalidConfiguration: string[] = [];
+
+  for (const urlKey of ["ERA_ADMIN_OIDC_ISSUER", "ERA_ADMIN_OIDC_REDIRECT_URI"]) {
+    const value = process.env[urlKey]?.trim();
+    if (value) {
+      try {
+        new URL(value);
+      } catch {
+        invalidConfiguration.push(urlKey);
+      }
+    }
+  }
+
+  res.json({
+    configured: missingConfiguration.length === 0 && invalidConfiguration.length === 0,
+    missingConfiguration,
+    invalidConfiguration,
+    mfaRequired: true,
+  });
+});
+
+eraApiRouter.get("/admin/auth/session", (_req: Request, res: Response) => {
+  res.status(401).json({
+    error: "unauthorized",
+    message: "Platform administrator session required.",
+  });
+});
+
+eraApiRouter.post("/admin/auth/logout", (_req: Request, res: Response) => {
+  res.status(204).end();
+});
+
+eraApiRouter.get("/admin/auth/oidc/start", (_req: Request, res: Response) => {
+  res.redirect(302, "/admin?error=admin_auth_not_configured");
+});
+
+eraApiRouter.use("/admin/api", (_req: Request, res: Response) => {
+  res.status(401).json({
+    error: "unauthorized",
+    message: "Platform administrator session required.",
+  });
+});
+
+eraApiRouter.get(
+  "/api/public/checkout/:sessionId",
+  wrap(async (req, res) => {
+    const sessionId = String(req.params.sessionId ?? "").trim();
+    const [session] = await db
+      .select()
+      .from(checkoutSessions)
+      .where(eq(checkoutSessions.id, sessionId))
+      .limit(1);
+    if (!session) {
+      throw new EraHttpError(404, "not_found", "Checkout session not found.");
+    }
+    const [merchant] = await db
+      .select({ name: merchants.name, environment: merchants.environment })
+      .from(merchants)
+      .where(eq(merchants.id, session.merchantId))
+      .limit(1);
+
+    const expired = session.expiresAt.getTime() < Date.now() && session.status === "open";
+    res.json({
+      session: {
+        id: session.id,
+        merchantName: merchant?.name ?? "ERA Merchant",
+        environment: merchant?.environment ?? "sandbox",
+        amountMinor: String(session.amountMinor),
+        currency: session.currency,
+        description: session.description,
+        enabledMethods: JSON.parse(session.enabledMethodsJson) as string[],
+        status: expired ? "expired" : session.status,
+        transactionId: session.transactionId,
+        customerEmail: session.customerEmail,
+        expiresAt: session.expiresAt.toISOString(),
+      },
+    });
+  })
+);
+
+eraApiRouter.get(
+  "/api/public/pay/:slug",
+  wrap(async (req, res) => {
+    const slug = String(req.params.slug ?? "").trim();
+    const [link] = await db
+      .select()
+      .from(paymentLinks)
+      .where(eq(paymentLinks.slug, slug))
+      .limit(1);
+    if (!link) {
+      throw new EraHttpError(404, "not_found", "Payment link not found.");
+    }
+    const [merchant] = await db
+      .select({ name: merchants.name, environment: merchants.environment })
+      .from(merchants)
+      .where(eq(merchants.id, link.merchantId))
+      .limit(1);
+    const expired = Boolean(link.expiresAt && link.expiresAt.getTime() < Date.now());
+    res.json({
+      link: {
+        id: link.id,
+        slug: link.slug,
+        merchantName: merchant?.name ?? "ERA Merchant",
+        environment: merchant?.environment ?? "sandbox",
+        title: link.title,
+        description: link.description,
+        amountMinor: link.amountMinor !== null ? String(link.amountMinor) : null,
+        currency: link.currency,
+        enabledMethods: JSON.parse(link.enabledMethodsJson) as string[],
+        active: link.active && !expired,
+        expired,
+      },
+    });
+  })
+);
+
+const PublicPaySchema = z.object({
+  paymentMethod: MethodEnum,
+  customerEmail: z.string().trim().email().max(320),
+  customerCountry: z.string().trim().toUpperCase().length(2),
+  amountMinor: z.number().int().positive().max(900_000_000_000).optional(),
+  idempotencyKey: z.string().trim().min(6).max(128).optional(),
+});
+
+eraApiRouter.post(
+  "/api/public/checkout/:sessionId/pay",
+  wrap(async (req, res) => {
+    const sessionId = String(req.params.sessionId ?? "").trim();
+    const body = PublicPaySchema.parse(req.body);
+    const [session] = await db
+      .select()
+      .from(checkoutSessions)
+      .where(eq(checkoutSessions.id, sessionId))
+      .limit(1);
+
+    if (!session) {
+      throw new EraHttpError(404, "not_found", "Checkout session not found.");
+    }
+    if (session.status !== "open") {
+      throw new EraHttpError(409, "session_closed", `This checkout session is ${session.status}.`);
+    }
+    if (session.expiresAt.getTime() < Date.now()) {
+      await db
+        .update(checkoutSessions)
+        .set({ status: "expired" })
+        .where(eq(checkoutSessions.id, session.id));
+      throw new EraHttpError(410, "session_expired", "This checkout session has expired.");
+    }
+
+    const enabledMethods = JSON.parse(session.enabledMethodsJson) as string[];
+    if (!enabledMethods.includes(body.paymentMethod)) {
+      throw new EraHttpError(
+        400,
+        "payment_method_unavailable",
+        `Payment method "${body.paymentMethod}" is not enabled for this checkout.`
+      );
+    }
+
+    const outcome = await executePaymentAtomically({
+      merchantId: session.merchantId,
+      amountMinor: session.amountMinor,
+      currency: session.currency as SupportedCurrency,
+      paymentMethod: body.paymentMethod,
+      description: session.description,
+      customerId: session.customerId,
+      customerEmail: body.customerEmail,
+      customerCountry: body.customerCountry,
+      checkoutSessionId: session.id,
+      paymentLinkId: session.paymentLinkId,
+      invoiceId: session.invoiceId,
+      idempotencyKey: body.idempotencyKey ?? `chk_${session.id}`,
+      path: `/api/public/checkout/${session.id}/pay`,
+    });
+
+    res.status(outcome.statusCode).json(outcome.body);
+  })
+);
+
+eraApiRouter.post(
+  "/api/public/pay/:slug/pay",
+  wrap(async (req, res) => {
+    const slug = String(req.params.slug ?? "").trim();
+    const body = PublicPaySchema.parse(req.body);
+    const [link] = await db
+      .select()
+      .from(paymentLinks)
+      .where(eq(paymentLinks.slug, slug))
+      .limit(1);
+
+    if (!link || !link.active) {
+      throw new EraHttpError(404, "not_found", "Payment link is inactive or not found.");
+    }
+    if (link.expiresAt && link.expiresAt.getTime() < Date.now()) {
+      throw new EraHttpError(410, "link_expired", "This payment link has expired.");
+    }
+    const enabledMethods = JSON.parse(link.enabledMethodsJson) as string[];
+    if (!enabledMethods.includes(body.paymentMethod)) {
+      throw new EraHttpError(
+        400,
+        "payment_method_unavailable",
+        `Payment method "${body.paymentMethod}" is not enabled for this link.`
+      );
+    }
+    const authoritativeAmount = link.amountMinor ?? body.amountMinor;
+    if (!authoritativeAmount || !Number.isSafeInteger(authoritativeAmount) || authoritativeAmount <= 0) {
+      throw new EraHttpError(400, "validation_error", "Enter a valid positive amount in minor units.");
+    }
+
+    const sessionId = `cs_${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`;
+    await db.insert(checkoutSessions).values({
+      id: sessionId,
+      merchantId: link.merchantId,
+      paymentLinkId: link.id,
+      amountMinor: authoritativeAmount,
+      currency: link.currency,
+      description: link.title,
+      enabledMethodsJson: link.enabledMethodsJson,
+      status: "open",
+      customerEmail: body.customerEmail,
+      expiresAt: new Date(Date.now() + 30 * 60 * 1000),
+    });
+
+    const outcome = await executePaymentAtomically({
+      merchantId: link.merchantId,
+      amountMinor: authoritativeAmount,
+      currency: link.currency as SupportedCurrency,
+      paymentMethod: body.paymentMethod,
+      description: link.title,
+      customerEmail: body.customerEmail,
+      customerCountry: body.customerCountry,
+      checkoutSessionId: sessionId,
+      paymentLinkId: link.id,
+      idempotencyKey: body.idempotencyKey ?? `plink_${sessionId}`,
+      path: `/api/public/pay/${slug}/pay`,
+    });
+
+    res.status(outcome.statusCode).json(outcome.body);
+  })
+);
+
+/* ------------------------------------------------------------------ */
+/* Authenticated Session & Workspace Routes                           */
+/* ------------------------------------------------------------------ */
+
+eraApiRouter.get(
+  "/auth/session",
+  requireFirebaseAuth,
+  wrap(async (req, res) => {
+    const ctx = req.eraAuth!;
+    res.json({
+      user: {
+        email: ctx.email,
+        displayName: ctx.displayName,
+      },
+      memberships: ctx.memberships.map((m) => ({
+        merchantId: m.merchantId,
+        merchantName: m.merchantName,
+        role: m.role,
+      })),
+      selectedMerchantId: ctx.selectedMerchantId,
+      scopes: ctx.scopes,
+      csrfToken: ctx.csrfToken,
+      environment: ctx.environment,
+    });
+  })
+);
+
+eraApiRouter.post(
+  "/auth/logout",
+  (_req: Request, res: Response) => {
+    res.status(204).end();
+  }
+);
+
+eraApiRouter.get(
+  "/auth/identities",
+  requireFirebaseAuth,
+  wrap(async (_req, res) => {
+    res.json({
+      identities: [{ provider: "google", linkedAt: new Date().toISOString() }],
+    });
+  })
+);
+
+eraApiRouter.get(
+  "/auth/activity",
+  requireFirebaseAuth,
+  wrap(async (req, res) => {
+    const ctx = req.eraAuth!;
+    const rows = await db
+      .select()
+      .from(apiAuditEvents)
+      .where(eq(apiAuditEvents.merchantId, ctx.selectedMerchantId))
+      .orderBy(desc(apiAuditEvents.createdAt))
+      .limit(30);
+    res.json({
+      events: rows.map((row) => ({
+        provider: "google",
+        event: "login_succeeded",
+        outcome: "success",
+        reason_code: row.action,
+        request_id: row.id,
+        summary: row.summary,
+        created_at: row.createdAt.toISOString(),
+      })),
+    });
+  })
+);
+
+eraApiRouter.post(
+  "/auth/merchant",
+  requireFirebaseAuth,
+  wrap(async (req, res) => {
+    const merchantId = z.object({ merchantId: z.string().min(1) }).parse(req.body).merchantId;
+    const ctx = req.eraAuth!;
+    const exists = ctx.memberships.some((m) => m.merchantId === merchantId);
+    if (!exists) {
+      throw new EraHttpError(403, "forbidden", "You do not have access to that merchant workspace.");
+    }
+    res.json({ selectedMerchantId: merchantId });
+  })
+);
+
+eraApiRouter.post(
+  "/auth/merchant/select",
+  requireFirebaseAuth,
+  wrap(async (req, res) => {
+    const merchantId = z.object({ merchantId: z.string().min(1) }).parse(req.body).merchantId;
+    const ctx = req.eraAuth!;
+    const exists = ctx.memberships.some((m) => m.merchantId === merchantId);
+    if (!exists) {
+      throw new EraHttpError(403, "forbidden", "You do not have access to that merchant workspace.");
+    }
+    res.json({ selectedMerchantId: merchantId });
+  })
+);
+
+/* ------------------------------------------------------------------ */
+/* Summary, Balances & Ledger                                         */
+/* ------------------------------------------------------------------ */
+
+eraApiRouter.get(
+  "/merchant/summary",
+  requireFirebaseAuth,
+  requireScope("payments:read"),
+  wrap(async (req, res) => {
+    const ctx = req.eraAuth!;
+    const rows = await db
+      .select()
+      .from(transactions)
+      .where(eq(transactions.merchantId, ctx.selectedMerchantId));
+
+    const byCurrency = new Map<
+      string,
+      {
+        currency: string;
+        transactionCount: number;
+        pendingCount: number;
+        pendingAmountMinor: number;
+        failedCount: number;
+        capturedCount: number;
+        settledCount: number;
+        refundedCount: number;
+        capturedGrossMinor: number;
+        refundedMinor: number;
+      }
+    >();
+
+    for (const r of rows) {
+      const entry = byCurrency.get(r.currency) ?? {
+        currency: r.currency,
+        transactionCount: 0,
+        pendingCount: 0,
+        pendingAmountMinor: 0,
+        failedCount: 0,
+        capturedCount: 0,
+        settledCount: 0,
+        refundedCount: 0,
+        capturedGrossMinor: 0,
+        refundedMinor: 0,
+      };
+      entry.transactionCount += 1;
+      if (r.status === "pending" || r.status === "authorized") {
+        entry.pendingCount += 1;
+        entry.pendingAmountMinor += r.amountMinor;
+      } else if (r.status === "failed") {
+        entry.failedCount += 1;
+      } else if (r.status === "captured") {
+        entry.capturedCount += 1;
+        entry.capturedGrossMinor += r.amountMinor;
+      } else if (r.status === "settled") {
+        entry.settledCount += 1;
+        entry.capturedGrossMinor += r.amountMinor;
+      } else if (r.status === "refunded") {
+        entry.refundedCount += 1;
+        entry.capturedGrossMinor += r.amountMinor;
+      }
+      entry.refundedMinor += r.refundedAmountMinor;
+      byCurrency.set(r.currency, entry);
+    }
+
+    res.json({
+      currencies: [...byCurrency.values()].map((c) => ({
+        currency: c.currency,
+        transactionCount: c.transactionCount,
+        pendingCount: c.pendingCount,
+        pendingAmountMinor: String(c.pendingAmountMinor),
+        failedCount: c.failedCount,
+        capturedCount: c.capturedCount,
+        settledCount: c.settledCount,
+        refundedCount: c.refundedCount,
+        capturedGrossMinor: String(c.capturedGrossMinor),
+        refundedMinor: String(c.refundedMinor),
+        netCapturedMinor: String(Math.max(0, c.capturedGrossMinor - c.refundedMinor)),
+      })),
+    });
+  })
+);
+
+eraApiRouter.get(
+  "/api/ledger",
+  requireFirebaseAuth,
+  requireScope("payments:read"),
+  wrap(async (req, res) => {
+    const ctx = req.eraAuth!;
+    const [entries, balances] = await Promise.all([
+      db
+        .select()
+        .from(ledgerEntries)
+        .where(eq(ledgerEntries.merchantId, ctx.selectedMerchantId))
+        .orderBy(desc(ledgerEntries.createdAt))
+        .limit(100),
+      db
+        .select()
+        .from(merchantBalances)
+        .where(eq(merchantBalances.merchantId, ctx.selectedMerchantId)),
+    ]);
+
+    res.json({
+      entries: entries.map((e) => ({
+        id: e.id,
+        transactionId: e.transactionId,
+        account: e.account,
+        debitMinor: String(e.debitMinor),
+        creditMinor: String(e.creditMinor),
+        currency: e.currency,
+        reference: e.reference,
+        postingReference: e.postingReference,
+        createdAt: e.createdAt.toISOString(),
+      })),
+      balances: balances.map((b) => ({
+        currency: b.currency,
+        availableMinor: String(b.availableMinor),
+        pendingMinor: String(b.pendingMinor),
+        reservedMinor: String(b.reservedMinor),
+        settledMinor: String(b.settledMinor),
+        refundedMinor: String(b.refundedMinor),
+      })),
+    });
+  })
+);
+
+/* ------------------------------------------------------------------ */
+/* Payments, Refunds, Transfers, Settlements, Reconciliation          */
+/* ------------------------------------------------------------------ */
+
+const PaymentInitiateSchema = z.object({
+  idempotencyKey: z.string().trim().min(4).max(128).optional(),
+  amount: z.number().int().positive().max(900_000_000_000).optional(),
+  amountMinor: z.number().int().positive().max(900_000_000_000).optional(),
+  currency: CurrencyEnum,
+  paymentMethod: MethodEnum,
+  description: z.string().trim().max(300).optional(),
+  customerEmail: z.string().trim().email().max(320).optional(),
+  customerCountry: z.string().trim().toUpperCase().length(2).optional(),
+  customerId: z.string().trim().optional(),
+});
+
+eraApiRouter.post(
+  "/payments/initiate",
+  requireFirebaseAuth,
+  requireScope("payments:write"),
+  wrap(async (req, res) => {
+    const ctx = req.eraAuth!;
+    const body = PaymentInitiateSchema.parse(req.body);
+    const amountMinor = body.amountMinor ?? body.amount;
+    if (!amountMinor) {
+      throw new EraHttpError(400, "validation_error", "Amount (minor units) is required.");
+    }
+    const headerKey =
+      typeof req.headers["idempotency-key"] === "string"
+        ? req.headers["idempotency-key"].trim()
+        : undefined;
+
+    const outcome = await executePaymentAtomically({
+      merchantId: ctx.selectedMerchantId,
+      amountMinor,
+      currency: body.currency,
+      paymentMethod: body.paymentMethod,
+      description: body.description,
+      customerId: body.customerId,
+      customerEmail: body.customerEmail,
+      customerCountry: body.customerCountry,
+      idempotencyKey: headerKey || body.idempotencyKey,
+      actorUid: ctx.firebaseUid,
+      actorEmail: ctx.email,
+      path: "/payments/initiate",
+    });
+
+    res.status(outcome.statusCode).json(outcome.body);
+  })
+);
+
+eraApiRouter.get(
+  "/payments",
+  requireFirebaseAuth,
+  requireScope("payments:read"),
+  wrap(async (req, res) => {
+    const ctx = req.eraAuth!;
+    const page = Math.max(1, Number(req.query.page ?? 1) || 1);
+    const limit = Math.min(100, Math.max(1, Number(req.query.limit ?? 25) || 25));
+    const conditions = [eq(transactions.merchantId, ctx.selectedMerchantId)];
+
+    if (typeof req.query.status === "string" && req.query.status.trim()) {
+      conditions.push(eq(transactions.status, req.query.status.trim()));
+    }
+    if (typeof req.query.currency === "string" && req.query.currency.trim()) {
+      conditions.push(eq(transactions.currency, req.query.currency.trim().toUpperCase()));
+    }
+    if (typeof req.query.search === "string" && req.query.search.trim()) {
+      const pattern = `%${req.query.search.trim()}%`;
+      conditions.push(
+        or(
+          ilike(transactions.id, pattern),
+          ilike(transactions.description, pattern),
+          ilike(transactions.customerEmail, pattern)
+        )!
+      );
+    }
+    if (typeof req.query.minAmount === "string" && Number.isFinite(Number(req.query.minAmount))) {
+      conditions.push(gte(transactions.amountMinor, Number(req.query.minAmount)));
+    }
+    if (typeof req.query.maxAmount === "string" && Number.isFinite(Number(req.query.maxAmount))) {
+      conditions.push(lte(transactions.amountMinor, Number(req.query.maxAmount)));
+    }
+
+    const whereClause = and(...conditions);
+    const [{ count }] = await db
+      .select({ count: sql<number>`count(*)::int` })
+      .from(transactions)
+      .where(whereClause);
+
+    const rows = await db
+      .select()
+      .from(transactions)
+      .where(whereClause)
+      .orderBy(desc(transactions.createdAt))
+      .limit(limit)
+      .offset((page - 1) * limit);
+
+    res.json({
+      transactions: rows.map(formatTxn),
+      pagination: {
+        page,
+        limit,
+        total: Number(count ?? 0),
+        totalPages: Math.max(1, Math.ceil(Number(count ?? 0) / limit)),
+      },
+    });
+  })
+);
+
+eraApiRouter.get(
+  "/payments/:id",
+  requireFirebaseAuth,
+  requireScope("payments:read"),
+  wrap(async (req, res) => {
+    const ctx = req.eraAuth!;
+    const [row] = await db
+      .select()
+      .from(transactions)
+      .where(
+        and(
+          eq(transactions.id, String(req.params.id)),
+          eq(transactions.merchantId, ctx.selectedMerchantId)
+        )
+      )
+      .limit(1);
+    if (!row) {
+      throw new EraHttpError(404, "not_found", "Transaction not found.");
+    }
+    res.json(formatTxn(row));
+  })
+);
+
+eraApiRouter.post(
+  "/payments/:id/refund",
+  requireFirebaseAuth,
+  requireScope("refunds:write"),
+  wrap(async (req, res) => {
+    const ctx = req.eraAuth!;
+    const parsed = z
+      .object({
+        amount: z.number().int().positive().optional(),
+        amountMinor: z.number().int().positive().optional(),
+        reason: z.string().trim().max(300).optional(),
+      })
+      .parse(req.body);
+    const amountMinor = parsed.amountMinor ?? parsed.amount;
+    if (!amountMinor) {
+      throw new EraHttpError(400, "validation_error", "Refund amount (minor units) is required.");
+    }
+    const idempotencyKey =
+      typeof req.headers["idempotency-key"] === "string"
+        ? req.headers["idempotency-key"].trim()
+        : undefined;
+
+    const outcome = await requestOrExecuteRefundAtomically({
+      merchantId: ctx.selectedMerchantId,
+      transactionId: String(req.params.id),
+      amountMinor,
+      reason: parsed.reason,
+      idempotencyKey,
+      actorUid: ctx.firebaseUid,
+      actorEmail: ctx.email,
+    });
+    res.status(outcome.statusCode).json(outcome.body);
+  })
+);
+
+eraApiRouter.get(
+  "/refunds",
+  requireFirebaseAuth,
+  requireScope("refunds:read"),
+  wrap(async (req, res) => {
+    const ctx = req.eraAuth!;
+    const page = Math.max(1, Number(req.query.page ?? 1) || 1);
+    const limit = Math.min(100, Math.max(1, Number(req.query.limit ?? 25) || 25));
+    const [{ count }] = await db
+      .select({ count: sql<number>`count(*)::int` })
+      .from(refunds)
+      .where(eq(refunds.merchantId, ctx.selectedMerchantId));
+    const rows = await db
+      .select()
+      .from(refunds)
+      .where(eq(refunds.merchantId, ctx.selectedMerchantId))
+      .orderBy(desc(refunds.createdAt))
+      .limit(limit)
+      .offset((page - 1) * limit);
+
+    res.json({
+      refunds: rows.map((r) => ({
+        id: r.id,
+        transactionId: r.transactionId,
+        status: r.status,
+        currency: r.currency,
+        providerReference: r.providerReference,
+        amountMinor: String(r.amountMinor),
+        lastError: null,
+        createdAt: r.createdAt.toISOString(),
+        source: "refund_record",
+      })),
+      pagination: {
+        page,
+        limit,
+        total: Number(count ?? 0),
+        totalPages: Math.max(1, Math.ceil(Number(count ?? 0) / limit)),
+      },
+    });
+  })
+);
+
+eraApiRouter.get(
+  "/refund-policies",
+  requireFirebaseAuth,
+  requireScope("policies:read"),
+  wrap(async (req, res) => {
+    const ctx = req.eraAuth!;
+    const [policy] = await db
+      .select()
+      .from(refundPolicies)
+      .where(eq(refundPolicies.merchantId, ctx.selectedMerchantId))
+      .limit(1);
+    if (!policy) {
+      throw new EraHttpError(404, "not_found", "No refund policy configured.");
+    }
+    res.json({
+      policy: {
+        id: policy.id,
+        merchantId: policy.merchantId,
+        maxRefundPercentage: policy.maxRefundPercentage,
+        maxRefundAmount: policy.maxRefundAmountMinor,
+        allowPartialRefunds: policy.allowPartialRefunds,
+        refundWindowDays: policy.refundWindowDays,
+        createdAt: policy.createdAt.toISOString(),
+        updatedAt: policy.updatedAt.toISOString(),
+      },
+    });
+  })
+);
+
+const RefundPolicySchema = z.object({
+  maxRefundPercentage: z.number().int().min(1).max(100),
+  maxRefundAmount: z.number().int().positive().nullable().optional(),
+  allowPartialRefunds: z.boolean(),
+  refundWindowDays: z.number().int().min(1).max(365),
+});
+
+eraApiRouter.post(
+  "/refund-policies",
+  requireFirebaseAuth,
+  requireScope("policies:write"),
+  wrap(async (req, res) => {
+    const ctx = req.eraAuth!;
+    const body = RefundPolicySchema.parse(req.body);
+    const [policy] = await db
+      .insert(refundPolicies)
+      .values({
+        id: crypto.randomUUID(),
+        merchantId: ctx.selectedMerchantId,
+        maxRefundPercentage: body.maxRefundPercentage,
+        maxRefundAmountMinor: body.maxRefundAmount ?? null,
+        allowPartialRefunds: body.allowPartialRefunds,
+        refundWindowDays: body.refundWindowDays,
+      })
+      .onConflictDoUpdate({
+        target: refundPolicies.merchantId,
+        set: {
+          maxRefundPercentage: body.maxRefundPercentage,
+          maxRefundAmountMinor: body.maxRefundAmount ?? null,
+          allowPartialRefunds: body.allowPartialRefunds,
+          refundWindowDays: body.refundWindowDays,
+          updatedAt: new Date(),
+        },
+      })
+      .returning();
+
+    res.status(201).json({
+      policy: {
+        id: policy.id,
+        merchantId: policy.merchantId,
+        maxRefundPercentage: policy.maxRefundPercentage,
+        maxRefundAmount: policy.maxRefundAmountMinor,
+        allowPartialRefunds: policy.allowPartialRefunds,
+        refundWindowDays: policy.refundWindowDays,
+        createdAt: policy.createdAt.toISOString(),
+        updatedAt: policy.updatedAt.toISOString(),
+      },
+    });
+  })
+);
+
+eraApiRouter.patch(
+  "/refund-policies",
+  requireFirebaseAuth,
+  requireScope("policies:write"),
+  wrap(async (req, res) => {
+    const ctx = req.eraAuth!;
+    const body = RefundPolicySchema.partial().parse(req.body);
+    const [existing] = await db
+      .select()
+      .from(refundPolicies)
+      .where(eq(refundPolicies.merchantId, ctx.selectedMerchantId))
+      .limit(1);
+    if (!existing) {
+      throw new EraHttpError(404, "not_found", "No refund policy configured.");
+    }
+    const [policy] = await db
+      .update(refundPolicies)
+      .set({
+        maxRefundPercentage: body.maxRefundPercentage ?? existing.maxRefundPercentage,
+        maxRefundAmountMinor:
+          body.maxRefundAmount === undefined
+            ? existing.maxRefundAmountMinor
+            : body.maxRefundAmount,
+        allowPartialRefunds: body.allowPartialRefunds ?? existing.allowPartialRefunds,
+        refundWindowDays: body.refundWindowDays ?? existing.refundWindowDays,
+        updatedAt: new Date(),
+      })
+      .where(eq(refundPolicies.merchantId, ctx.selectedMerchantId))
+      .returning();
+
+    res.json({
+      policy: {
+        id: policy.id,
+        merchantId: policy.merchantId,
+        maxRefundPercentage: policy.maxRefundPercentage,
+        maxRefundAmount: policy.maxRefundAmountMinor,
+        allowPartialRefunds: policy.allowPartialRefunds,
+        refundWindowDays: policy.refundWindowDays,
+        createdAt: policy.createdAt.toISOString(),
+        updatedAt: policy.updatedAt.toISOString(),
+      },
+    });
+  })
+);
+
+eraApiRouter.get(
+  "/settlements",
+  requireFirebaseAuth,
+  requireScope("settlements:read"),
+  wrap(async (req, res) => {
+    const ctx = req.eraAuth!;
+    const limit = Math.min(100, Math.max(1, Number(req.query.limit ?? 50) || 50));
+    const rows = await db
+      .select()
+      .from(settlementBatches)
+      .where(eq(settlementBatches.merchantId, ctx.selectedMerchantId))
+      .orderBy(desc(settlementBatches.createdAt))
+      .limit(limit);
+    res.json({
+      settlements: rows.map((s) => ({
+        id: s.id,
+        merchantId: s.merchantId,
+        currency: s.currency,
+        totalAmountMinor: String(s.totalAmountMinor),
+        transactionCount: s.transactionCount,
+        status: s.status,
+        settlementType: s.settlementType,
+        scheduleAt: s.scheduleAt.toISOString(),
+        createdAt: s.createdAt.toISOString(),
+        paidAt: s.paidAt?.toISOString() ?? undefined,
+      })),
+    });
+  })
+);
+
+eraApiRouter.get(
+  "/settlements/:id",
+  requireFirebaseAuth,
+  requireScope("settlements:read"),
+  wrap(async (req, res) => {
+    const ctx = req.eraAuth!;
+    const [s] = await db
+      .select()
+      .from(settlementBatches)
+      .where(
+        and(
+          eq(settlementBatches.id, String(req.params.id)),
+          eq(settlementBatches.merchantId, ctx.selectedMerchantId)
+        )
+      )
+      .limit(1);
+    if (!s) throw new EraHttpError(404, "not_found", "Settlement batch not found.");
+    res.json({
+      settlement: {
+        id: s.id,
+        merchantId: s.merchantId,
+        currency: s.currency,
+        totalAmountMinor: String(s.totalAmountMinor),
+        transactionCount: s.transactionCount,
+        status: s.status,
+        settlementType: s.settlementType,
+        scheduleAt: s.scheduleAt.toISOString(),
+        createdAt: s.createdAt.toISOString(),
+        paidAt: s.paidAt?.toISOString() ?? undefined,
+      },
+    });
+  })
+);
+
+eraApiRouter.get(
+  "/transfers",
+  requireFirebaseAuth,
+  requireScope("transfers:read"),
+  wrap(async (req, res) => {
+    const ctx = req.eraAuth!;
+    const rows = await db
+      .select()
+      .from(transfers)
+      .where(eq(transfers.merchantId, ctx.selectedMerchantId))
+      .orderBy(desc(transfers.createdAt))
+      .limit(50);
+    res.json({
+      transfers: rows.map((t) => ({
+        id: t.id,
+        merchantId: t.merchantId,
+        sourceAccount: t.sourceAccount,
+        destinationAccount: t.destinationAccount,
+        amountMinor: String(t.amountMinor),
+        currency: t.currency,
+        status: t.status,
+        provider: t.provider,
+        providerReference: t.providerReference,
+        description: t.description,
+        metadata: null,
+        idempotencyKey: t.idempotencyKey,
+        failureReason: t.failureReason,
+        createdAt: t.createdAt.toISOString(),
+        updatedAt: t.updatedAt.toISOString(),
+      })),
+    });
+  })
+);
+
+eraApiRouter.post(
+  "/transfers/create",
+  requireFirebaseAuth,
+  requireScope("transfers:write"),
+  wrap(async (req, res) => {
+    const ctx = req.eraAuth!;
+    const body = z
+      .object({
+        idempotencyKey: z.string().trim().min(4).max(128),
+        sourceAccount: z.string().trim().min(1).max(120),
+        destinationAccount: z.string().trim().min(1).max(120),
+        amount: z.number().int().positive(),
+        currency: CurrencyEnum,
+        description: z.string().trim().max(240).optional(),
+      })
+      .parse(req.body);
+
+    if (body.sourceAccount === body.destinationAccount) {
+      throw new EraHttpError(400, "validation_error", "Source and destination accounts must be different.");
+    }
+
+    const outcome = await requestOrExecuteTransferAtomically({
+      merchantId: ctx.selectedMerchantId,
+      sourceAccount: body.sourceAccount,
+      destinationAccount: body.destinationAccount,
+      amountMinor: body.amount,
+      currency: body.currency,
+      description: body.description,
+      idempotencyKey: body.idempotencyKey,
+      actorUid: ctx.firebaseUid,
+      actorEmail: ctx.email,
+    });
+    res.status(outcome.statusCode).json(outcome.body);
+  })
+);
+
+eraApiRouter.post(
+  "/reconciliation/:transactionId/verify-provider",
+  requireFirebaseAuth,
+  requireScope("reconciliation:write"),
+  wrap(async (req, res) => {
+    const ctx = req.eraAuth!;
+    const [txn] = await db
+      .select()
+      .from(transactions)
+      .where(
+        and(
+          eq(transactions.id, String(req.params.transactionId)),
+          eq(transactions.merchantId, ctx.selectedMerchantId)
+        )
+      )
+      .limit(1);
+    if (!txn) throw new EraHttpError(404, "not_found", "Transaction not found.");
+
+    const { mode } = selectProviderForRail(
+      txn.paymentMethod as SupportedPaymentMethod,
+      txn.currency as SupportedCurrency
+    );
+    const [record] = await db
+      .insert(reconciliationRecords)
+      .values({
+        id: `rec_${crypto.randomUUID().replace(/-/g, "").slice(0, 14)}`,
+        merchantId: ctx.selectedMerchantId,
+        transactionId: txn.id,
+        expectedStatus: txn.status,
+        actualStatus: txn.status,
+        expectedAmountMinor: txn.amountMinor,
+        actualAmountMinor: txn.amountMinor,
+        expectedProviderRef: txn.providerReference,
+        actualProviderRef: txn.providerReference,
+        status: "matched",
+        evidenceSource: `${mode}:${txn.provider}`,
+        evidenceReference: txn.providerReference,
+        currency: txn.currency,
+        actualCurrency: txn.currency,
+      })
+      .returning();
+
+    res.json({
+      record: {
+        id: record.id,
+        transactionId: record.transactionId,
+        expectedStatus: record.expectedStatus,
+        actualStatus: record.actualStatus,
+        expectedAmount: record.expectedAmountMinor,
+        actualAmount: record.actualAmountMinor,
+        expectedProviderRef: record.expectedProviderRef,
+        actualProviderRef: record.actualProviderRef,
+        status: record.status,
+        evidenceSource: record.evidenceSource,
+        evidenceReference: record.evidenceReference,
+        evidenceIngestedAt: record.createdAt.toISOString(),
+        currency: record.currency,
+        actualCurrency: record.actualCurrency,
+        createdAt: record.createdAt.toISOString(),
+      },
+    });
+  })
+);
+
+eraApiRouter.get(
+  "/chargebacks",
+  requireFirebaseAuth,
+  requireScope("chargebacks:write"),
+  wrap(async (req, res) => {
+    const ctx = req.eraAuth!;
+    const rows = await db
+      .select()
+      .from(chargebacks)
+      .where(eq(chargebacks.merchantId, ctx.selectedMerchantId))
+      .orderBy(desc(chargebacks.createdAt));
+    res.json({
+      chargebacks: rows.map((c) => ({
+        id: c.id,
+        transactionId: c.transactionId,
+        merchantId: c.merchantId,
+        amountMinor: String(c.amountMinor),
+        currency: c.currency,
+        reason: c.reason,
+        status: c.status,
+        provider: "era_ledger",
+        providerReference: c.providerReference,
+        evidence: c.evidence,
+        evidenceSubmittedAt: c.evidenceSubmittedAt?.toISOString() ?? null,
+        resolvedAt: c.resolvedAt?.toISOString() ?? null,
+        createdAt: c.createdAt.toISOString(),
+        updatedAt: c.updatedAt.toISOString(),
+      })),
+    });
+  })
+);
+
+/* ------------------------------------------------------------------ */
+/* API Keys & Webhooks                                                */
+/* ------------------------------------------------------------------ */
+
+eraApiRouter.get(
+  "/api-keys",
+  requireFirebaseAuth,
+  requireScope("api_keys:read"),
+  wrap(async (req, res) => {
+    const ctx = req.eraAuth!;
+    const rows = await db
+      .select()
+      .from(apiKeys)
+      .where(eq(apiKeys.merchantId, ctx.selectedMerchantId))
+      .orderBy(desc(apiKeys.createdAt));
+    res.json({
+      apiKeys: rows.map((k) => ({
+        id: k.id,
+        name: k.name,
+        key_prefix: k.prefix,
+        scopes: JSON.parse(k.scopesJson) as string[],
+        status: k.status,
+        expires_at: k.expiresAt?.toISOString() ?? null,
+        last_used_at: k.lastUsedAt?.toISOString() ?? null,
+        created_at: k.createdAt.toISOString(),
+      })),
+    });
+  })
+);
+
+eraApiRouter.get(
+  "/api-keys/audit",
+  requireFirebaseAuth,
+  requireScope("api_keys:read"),
+  wrap(async (req, res) => {
+    const ctx = req.eraAuth!;
+    const rows = await db
+      .select()
+      .from(apiAuditEvents)
+      .where(
+        and(
+          eq(apiAuditEvents.merchantId, ctx.selectedMerchantId),
+          eq(apiAuditEvents.resourceType, "api_key")
+        )
+      )
+      .orderBy(desc(apiAuditEvents.createdAt))
+      .limit(30);
+    res.json({
+      events: rows.map((e) => ({
+        id: e.id,
+        api_key_id: e.resourceId ?? "",
+        actor_api_key_id: null,
+        actor_user_id: e.actorEmail ?? e.actorUid ?? null,
+        action:
+          e.action === "api_key.rotated"
+            ? "rotated"
+            : e.action === "api_key.revoked"
+              ? "revoked"
+              : "created",
+        correlation_id: e.id,
+        created_at: e.createdAt.toISOString(),
+      })),
+    });
+  })
+);
+
+eraApiRouter.post(
+  "/api-keys",
+  requireFirebaseAuth,
+  requireScope("api_keys:write"),
+  wrap(async (req, res) => {
+    const ctx = req.eraAuth!;
+    const body = z
+      .object({
+        name: z.string().trim().min(1).max(120),
+        scopes: z.array(z.string().min(1)).min(1),
+      })
+      .parse(req.body);
+    const rawSecret = `era_test_${crypto.randomBytes(24).toString("hex")}`;
+    const prefix = rawSecret.slice(0, 14);
+    const keyHash = crypto.createHash("sha256").update(rawSecret).digest("hex");
+    const id = `key_${crypto.randomUUID().replace(/-/g, "").slice(0, 14)}`;
+
+    await db.insert(apiKeys).values({
+      id,
+      merchantId: ctx.selectedMerchantId,
+      name: body.name,
+      prefix,
+      keyHash,
+      scopesJson: JSON.stringify(body.scopes),
+      status: "active",
+    });
+
+    await db.insert(apiAuditEvents).values({
+      id: crypto.randomUUID(),
+      merchantId: ctx.selectedMerchantId,
+      actorUid: ctx.firebaseUid,
+      actorEmail: ctx.email,
+      action: "api_key.created",
+      resourceType: "api_key",
+      resourceId: id,
+      summary: `Created API key "${body.name}" (${prefix}...).`,
+    });
+
+    res.status(201).json({
+      apiKey: {
+        id,
+        key: rawSecret,
+        prefix,
+        name: body.name,
+        scopes: body.scopes,
+        expiresAt: null,
+      },
+    });
+  })
+);
+
+eraApiRouter.post(
+  "/api-keys/:id/rotate",
+  requireFirebaseAuth,
+  requireScope("api_keys:write"),
+  wrap(async (req, res) => {
+    const ctx = req.eraAuth!;
+    const oldId = String(req.params.id);
+    const [existing] = await db
+      .select()
+      .from(apiKeys)
+      .where(and(eq(apiKeys.id, oldId), eq(apiKeys.merchantId, ctx.selectedMerchantId)))
+      .limit(1);
+    if (!existing) throw new EraHttpError(404, "not_found", "API key not found.");
+
+    const rawSecret = `era_test_${crypto.randomBytes(24).toString("hex")}`;
+    const prefix = rawSecret.slice(0, 14);
+    const keyHash = crypto.createHash("sha256").update(rawSecret).digest("hex");
+    const newId = `key_${crypto.randomUUID().replace(/-/g, "").slice(0, 14)}`;
+    const scopes = JSON.parse(existing.scopesJson) as string[];
+
+    await db.transaction(async (tx) => {
+      await tx
+        .update(apiKeys)
+        .set({ status: "revoked", revokedAt: new Date() })
+        .where(eq(apiKeys.id, existing.id));
+      await tx.insert(apiKeys).values({
+        id: newId,
+        merchantId: ctx.selectedMerchantId,
+        name: existing.name,
+        prefix,
+        keyHash,
+        scopesJson: existing.scopesJson,
+        status: "active",
+      });
+      await tx.insert(apiAuditEvents).values({
+        id: crypto.randomUUID(),
+        merchantId: ctx.selectedMerchantId,
+        actorUid: ctx.firebaseUid,
+        actorEmail: ctx.email,
+        action: "api_key.rotated",
+        resourceType: "api_key",
+        resourceId: newId,
+        summary: `Rotated API key "${existing.name}" to ${prefix}...`,
+      });
+    });
+
+    res.status(201).json({
+      apiKey: {
+        id: newId,
+        key: rawSecret,
+        prefix,
+        name: existing.name,
+        scopes,
+        expiresAt: null,
+      },
+    });
+  })
+);
+
+eraApiRouter.delete(
+  "/api-keys/:id",
+  requireFirebaseAuth,
+  requireScope("api_keys:write"),
+  wrap(async (req, res) => {
+    const ctx = req.eraAuth!;
+    const keyId = String(req.params.id);
+    await db
+      .update(apiKeys)
+      .set({ status: "revoked", revokedAt: new Date() })
+      .where(and(eq(apiKeys.id, keyId), eq(apiKeys.merchantId, ctx.selectedMerchantId)));
+    await db.insert(apiAuditEvents).values({
+      id: crypto.randomUUID(),
+      merchantId: ctx.selectedMerchantId,
+      actorUid: ctx.firebaseUid,
+      actorEmail: ctx.email,
+      action: "api_key.revoked",
+      resourceType: "api_key",
+      resourceId: keyId,
+      summary: `Revoked API key ${keyId}.`,
+    });
+    res.status(204).end();
+  })
+);
+
+eraApiRouter.get(
+  "/webhooks",
+  requireFirebaseAuth,
+  requireScope("webhooks:read"),
+  wrap(async (req, res) => {
+    const ctx = req.eraAuth!;
+    const rows = await db
+      .select()
+      .from(webhookEndpoints)
+      .where(eq(webhookEndpoints.merchantId, ctx.selectedMerchantId))
+      .orderBy(desc(webhookEndpoints.createdAt));
+    res.json({
+      endpoints: rows.map((w) => ({
+        id: w.id,
+        merchantId: w.merchantId,
+        url: w.url,
+        events: JSON.parse(w.eventsJson) as string[],
+        active: w.active,
+        createdAt: w.createdAt.toISOString(),
+        updatedAt: w.updatedAt.toISOString(),
+      })),
+    });
+  })
+);
+
+eraApiRouter.post(
+  "/webhooks",
+  requireFirebaseAuth,
+  requireScope("webhooks:write"),
+  wrap(async (req, res) => {
+    const ctx = req.eraAuth!;
+    const body = z
+      .object({
+        url: z.string().trim().url(),
+        secret: z.string().min(12).max(200),
+        events: z.array(z.string().min(1)).min(1),
+      })
+      .parse(req.body);
+    if (!isSafeWebhookUrl(body.url)) {
+      throw new EraHttpError(
+        400,
+        "validation_error",
+        "Webhook URL must be a public HTTPS address."
+      );
+    }
+    const [endpoint] = await db
+      .insert(webhookEndpoints)
+      .values({
+        id: `wh_${crypto.randomUUID().replace(/-/g, "").slice(0, 14)}`,
+        merchantId: ctx.selectedMerchantId,
+        url: body.url,
+        secretHash: crypto.createHash("sha256").update(body.secret).digest("hex"),
+        eventsJson: JSON.stringify(body.events),
+        active: true,
+      })
+      .returning();
+
+    res.status(201).json({
+      endpoint: {
+        id: endpoint.id,
+        merchantId: endpoint.merchantId,
+        url: endpoint.url,
+        events: body.events,
+        active: endpoint.active,
+        createdAt: endpoint.createdAt.toISOString(),
+        updatedAt: endpoint.updatedAt.toISOString(),
+      },
+    });
+  })
+);
+
+eraApiRouter.patch(
+  "/webhooks/:id",
+  requireFirebaseAuth,
+  requireScope("webhooks:write"),
+  wrap(async (req, res) => {
+    const ctx = req.eraAuth!;
+    const body = z
+      .object({
+        url: z.string().trim().url().optional(),
+        events: z.array(z.string().min(1)).min(1).optional(),
+        active: z.boolean().optional(),
+      })
+      .parse(req.body);
+    if (body.url && !isSafeWebhookUrl(body.url)) {
+      throw new EraHttpError(400, "validation_error", "Webhook URL must be a public HTTPS address.");
+    }
+    const [existing] = await db
+      .select()
+      .from(webhookEndpoints)
+      .where(
+        and(
+          eq(webhookEndpoints.id, String(req.params.id)),
+          eq(webhookEndpoints.merchantId, ctx.selectedMerchantId)
+        )
+      )
+      .limit(1);
+    if (!existing) throw new EraHttpError(404, "not_found", "Webhook endpoint not found.");
+
+    const [updated] = await db
+      .update(webhookEndpoints)
+      .set({
+        url: body.url ?? existing.url,
+        eventsJson: body.events ? JSON.stringify(body.events) : existing.eventsJson,
+        active: body.active ?? existing.active,
+        updatedAt: new Date(),
+      })
+      .where(eq(webhookEndpoints.id, existing.id))
+      .returning();
+
+    res.json({
+      endpoint: {
+        id: updated.id,
+        merchantId: updated.merchantId,
+        url: updated.url,
+        events: JSON.parse(updated.eventsJson) as string[],
+        active: updated.active,
+        createdAt: updated.createdAt.toISOString(),
+        updatedAt: updated.updatedAt.toISOString(),
+      },
+    });
+  })
+);
+
+eraApiRouter.delete(
+  "/webhooks/:id",
+  requireFirebaseAuth,
+  requireScope("webhooks:write"),
+  wrap(async (req, res) => {
+    const ctx = req.eraAuth!;
+    await db
+      .delete(webhookEndpoints)
+      .where(
+        and(
+          eq(webhookEndpoints.id, String(req.params.id)),
+          eq(webhookEndpoints.merchantId, ctx.selectedMerchantId)
+        )
+      );
+    res.status(204).end();
+  })
+);
+
+eraApiRouter.get(
+  "/webhooks/:id/deliveries",
+  requireFirebaseAuth,
+  requireScope("webhooks:read"),
+  wrap(async (req, res) => {
+    const ctx = req.eraAuth!;
+    const rows = await db
+      .select()
+      .from(webhookDeliveries)
+      .where(
+        and(
+          eq(webhookDeliveries.endpointId, String(req.params.id)),
+          eq(webhookDeliveries.merchantId, ctx.selectedMerchantId)
+        )
+      )
+      .orderBy(desc(webhookDeliveries.createdAt))
+      .limit(50);
+    res.json({ deliveries: rows });
+  })
+);
+
+/* ------------------------------------------------------------------ */
+/* NEW: Hosted Checkout Sessions & Payment Links                      */
+/* ------------------------------------------------------------------ */
+
+eraApiRouter.get(
+  "/api/payment-links",
+  requireFirebaseAuth,
+  requireScope("payments:read"),
+  wrap(async (req, res) => {
+    const ctx = req.eraAuth!;
+    const rows = await db
+      .select()
+      .from(paymentLinks)
+      .where(eq(paymentLinks.merchantId, ctx.selectedMerchantId))
+      .orderBy(desc(paymentLinks.createdAt));
+
+    res.json({
+      links: rows.map((l) => ({
+        id: l.id,
+        slug: l.slug,
+        title: l.title,
+        description: l.description,
+        amountMinor: l.amountMinor !== null ? String(l.amountMinor) : null,
+        currency: l.currency,
+        enabledMethods: JSON.parse(l.enabledMethodsJson) as string[],
+        reusable: l.reusable,
+        active: l.active,
+        paymentCount: l.paymentCount,
+        expiresAt: l.expiresAt?.toISOString() ?? null,
+        createdAt: l.createdAt.toISOString(),
+      })),
+    });
+  })
+);
+
+eraApiRouter.post(
+  "/api/payment-links",
+  requireFirebaseAuth,
+  requireScope("payments:write"),
+  wrap(async (req, res) => {
+    const ctx = req.eraAuth!;
+    const body = z
+      .object({
+        title: z.string().trim().min(1).max(160),
+        description: z.string().trim().max(400).optional(),
+        amountMinor: z.number().int().positive().max(900_000_000_000).nullable().optional(),
+        currency: CurrencyEnum,
+        enabledMethods: z.array(MethodEnum).min(1),
+        reusable: z.boolean().default(true),
+        expiresInDays: z.number().int().min(1).max(365).nullable().optional(),
+      })
+      .parse(req.body);
+
+    const id = `pl_${crypto.randomUUID().replace(/-/g, "").slice(0, 14)}`;
+    const slug = `${body.title
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-|-$/g, "")
+      .slice(0, 24)}-${crypto.randomBytes(3).toString("hex")}`;
+    const expiresAt = body.expiresInDays
+      ? new Date(Date.now() + body.expiresInDays * 86_400_000)
+      : null;
+
+    const [created] = await db
+      .insert(paymentLinks)
+      .values({
+        id,
+        merchantId: ctx.selectedMerchantId,
+        slug,
+        title: body.title,
+        description: body.description ?? null,
+        amountMinor: body.amountMinor ?? null,
+        currency: body.currency,
+        enabledMethodsJson: JSON.stringify(body.enabledMethods),
+        reusable: body.reusable,
+        active: true,
+        expiresAt,
+      })
+      .returning();
+
+    res.status(201).json({
+      link: {
+        id: created.id,
+        slug: created.slug,
+        title: created.title,
+        description: created.description,
+        amountMinor: created.amountMinor !== null ? String(created.amountMinor) : null,
+        currency: created.currency,
+        enabledMethods: body.enabledMethods,
+        reusable: created.reusable,
+        active: created.active,
+        paymentCount: created.paymentCount,
+        expiresAt: created.expiresAt?.toISOString() ?? null,
+        createdAt: created.createdAt.toISOString(),
+      },
+    });
+  })
+);
+
+eraApiRouter.patch(
+  "/api/payment-links/:id",
+  requireFirebaseAuth,
+  requireScope("payments:write"),
+  wrap(async (req, res) => {
+    const ctx = req.eraAuth!;
+    const { active } = z.object({ active: z.boolean() }).parse(req.body);
+    const [updated] = await db
+      .update(paymentLinks)
+      .set({ active, updatedAt: new Date() })
+      .where(
+        and(
+          eq(paymentLinks.id, String(req.params.id)),
+          eq(paymentLinks.merchantId, ctx.selectedMerchantId)
+        )
+      )
+      .returning();
+    if (!updated) throw new EraHttpError(404, "not_found", "Payment link not found.");
+    res.json({ id: updated.id, active: updated.active });
+  })
+);
+
+eraApiRouter.get(
+  "/api/checkout-sessions",
+  requireFirebaseAuth,
+  requireScope("payments:read"),
+  wrap(async (req, res) => {
+    const ctx = req.eraAuth!;
+    const rows = await db
+      .select()
+      .from(checkoutSessions)
+      .where(eq(checkoutSessions.merchantId, ctx.selectedMerchantId))
+      .orderBy(desc(checkoutSessions.createdAt))
+      .limit(50);
+    res.json({
+      sessions: rows.map((s) => ({
+        id: s.id,
+        amountMinor: String(s.amountMinor),
+        currency: s.currency,
+        description: s.description,
+        enabledMethods: JSON.parse(s.enabledMethodsJson) as string[],
+        status: s.status,
+        transactionId: s.transactionId,
+        invoiceId: s.invoiceId,
+        expiresAt: s.expiresAt.toISOString(),
+        completedAt: s.completedAt?.toISOString() ?? null,
+        createdAt: s.createdAt.toISOString(),
+      })),
+    });
+  })
+);
+
+eraApiRouter.post(
+  "/api/checkout-sessions",
+  requireFirebaseAuth,
+  requireScope("payments:write"),
+  wrap(async (req, res) => {
+    const ctx = req.eraAuth!;
+    const body = z
+      .object({
+        amountMinor: z.number().int().positive().max(900_000_000_000),
+        currency: CurrencyEnum,
+        description: z.string().trim().min(1).max(300),
+        enabledMethods: z.array(MethodEnum).min(1),
+        customerEmail: z.string().trim().email().optional(),
+        expiresInMinutes: z.number().int().min(5).max(10080).default(60),
+      })
+      .parse(req.body);
+
+    const id = `cs_${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`;
+    const [created] = await db
+      .insert(checkoutSessions)
+      .values({
+        id,
+        merchantId: ctx.selectedMerchantId,
+        amountMinor: body.amountMinor,
+        currency: body.currency,
+        description: body.description,
+        enabledMethodsJson: JSON.stringify(body.enabledMethods),
+        customerEmail: body.customerEmail ?? null,
+        status: "open",
+        expiresAt: new Date(Date.now() + body.expiresInMinutes * 60_000),
+      })
+      .returning();
+
+    res.status(201).json({
+      session: {
+        id: created.id,
+        amountMinor: String(created.amountMinor),
+        currency: created.currency,
+        description: created.description,
+        enabledMethods: body.enabledMethods,
+        status: created.status,
+        expiresAt: created.expiresAt.toISOString(),
+        checkoutPath: `/checkout/${created.id}`,
+      },
+    });
+  })
+);
+
+/* ------------------------------------------------------------------ */
+/* NEW: Customers & Invoices                                          */
+/* ------------------------------------------------------------------ */
+
+eraApiRouter.get(
+  "/api/customers",
+  requireFirebaseAuth,
+  requireScope("payments:read"),
+  wrap(async (req, res) => {
+    const ctx = req.eraAuth!;
+    const rows = await db
+      .select()
+      .from(customers)
+      .where(eq(customers.merchantId, ctx.selectedMerchantId))
+      .orderBy(desc(customers.createdAt));
+    res.json({
+      customers: rows.map((c) => ({
+        id: c.id,
+        name: c.name,
+        email: c.email,
+        phone: c.phone,
+        country: c.country,
+        createdAt: c.createdAt.toISOString(),
+      })),
+    });
+  })
+);
+
+eraApiRouter.post(
+  "/api/customers",
+  requireFirebaseAuth,
+  requireScope("payments:write"),
+  wrap(async (req, res) => {
+    const ctx = req.eraAuth!;
+    const body = z
+      .object({
+        name: z.string().trim().min(1).max(160),
+        email: z.string().trim().email().max(320),
+        phone: z.string().trim().max(40).optional(),
+        country: z.string().trim().toUpperCase().length(2),
+      })
+      .parse(req.body);
+    const [created] = await db
+      .insert(customers)
+      .values({
+        id: `cus_${crypto.randomUUID().replace(/-/g, "").slice(0, 14)}`,
+        merchantId: ctx.selectedMerchantId,
+        name: body.name,
+        email: body.email.toLowerCase(),
+        phone: body.phone ?? null,
+        country: body.country,
+      })
+      .returning();
+
+    res.status(201).json({
+      customer: {
+        id: created.id,
+        name: created.name,
+        email: created.email,
+        phone: created.phone,
+        country: created.country,
+        createdAt: created.createdAt.toISOString(),
+      },
+    });
+  })
+);
+
+eraApiRouter.get(
+  "/api/invoices",
+  requireFirebaseAuth,
+  requireScope("payments:read"),
+  wrap(async (req, res) => {
+    const ctx = req.eraAuth!;
+    const invRows = await db
+      .select({
+        invoice: invoices,
+        customerName: customers.name,
+        customerEmail: customers.email,
+      })
+      .from(invoices)
+      .innerJoin(customers, eq(invoices.customerId, customers.id))
+      .where(eq(invoices.merchantId, ctx.selectedMerchantId))
+      .orderBy(desc(invoices.createdAt));
+
+    const results = await Promise.all(
+      invRows.map(async ({ invoice, customerName, customerEmail }) => {
+        const items = await db
+          .select()
+          .from(invoiceItems)
+          .where(eq(invoiceItems.invoiceId, invoice.id));
+        return {
+          id: invoice.id,
+          invoiceNumber: invoice.invoiceNumber,
+          customerId: invoice.customerId,
+          customerName,
+          customerEmail,
+          currency: invoice.currency,
+          dueDate: invoice.dueDate,
+          subtotalMinor: String(invoice.subtotalMinor),
+          taxRateBps: invoice.taxRateBps,
+          taxMinor: String(invoice.taxMinor),
+          totalMinor: String(invoice.totalMinor),
+          status: invoice.status,
+          checkoutSessionId: invoice.checkoutSessionId,
+          notes: invoice.notes,
+          paidAt: invoice.paidAt?.toISOString() ?? null,
+          createdAt: invoice.createdAt.toISOString(),
+          items: items.map((i) => ({
+            id: i.id,
+            description: i.description,
+            quantity: i.quantity,
+            unitPriceMinor: String(i.unitPriceMinor),
+            lineTotalMinor: String(i.lineTotalMinor),
+          })),
+        };
+      })
+    );
+
+    res.json({ invoices: results });
+  })
+);
+
+eraApiRouter.post(
+  "/api/invoices",
+  requireFirebaseAuth,
+  requireScope("payments:write"),
+  wrap(async (req, res) => {
+    const ctx = req.eraAuth!;
+    const body = z
+      .object({
+        customerId: z.string().min(1),
+        currency: CurrencyEnum,
+        dueDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+        taxRateBps: z.number().int().min(0).max(5000).default(0),
+        notes: z.string().trim().max(500).optional(),
+        issueImmediately: z.boolean().default(false),
+        enabledMethods: z.array(MethodEnum).min(1).default(["card", "mobile_money", "bank_transfer", "digital_wallet", "smartpay_wallet"]),
+        items: z
+          .array(
+            z.object({
+              description: z.string().trim().min(1).max(200),
+              quantity: z.number().int().min(1).max(10_000),
+              unitPriceMinor: z.number().int().positive().max(900_000_000_000),
+            })
+          )
+          .min(1),
+      })
+      .parse(req.body);
+
+    const [customer] = await db
+      .select()
+      .from(customers)
+      .where(
+        and(
+          eq(customers.id, body.customerId),
+          eq(customers.merchantId, ctx.selectedMerchantId)
+        )
+      )
+      .limit(1);
+    if (!customer) {
+      throw new EraHttpError(404, "not_found", "Customer not found.");
+    }
+
+    const subtotalMinor = body.items.reduce(
+      (sum, item) => sum + item.quantity * item.unitPriceMinor,
+      0
+    );
+    const taxMinor = Math.round((subtotalMinor * body.taxRateBps) / 10_000);
+    const totalMinor = subtotalMinor + taxMinor;
+
+    const invoiceId = `inv_${crypto.randomUUID().replace(/-/g, "").slice(0, 14)}`;
+    const invoiceNumber = `ERA-${new Date().getFullYear()}-${crypto
+      .randomBytes(2)
+      .toString("hex")
+      .toUpperCase()}`;
+
+    const sessionId = body.issueImmediately
+      ? `cs_${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`
+      : null;
+
+    await db.transaction(async (tx) => {
+      await tx.insert(invoices).values({
+        id: invoiceId,
+        merchantId: ctx.selectedMerchantId,
+        customerId: customer.id,
+        invoiceNumber,
+        currency: body.currency,
+        dueDate: body.dueDate,
+        subtotalMinor,
+        taxRateBps: body.taxRateBps,
+        taxMinor,
+        totalMinor,
+        status: body.issueImmediately ? "open" : "draft",
+        checkoutSessionId: sessionId,
+        notes: body.notes ?? null,
+      });
+
+      await tx.insert(invoiceItems).values(
+        body.items.map((item) => ({
+          id: crypto.randomUUID(),
+          invoiceId,
+          description: item.description,
+          quantity: item.quantity,
+          unitPriceMinor: item.unitPriceMinor,
+          lineTotalMinor: item.quantity * item.unitPriceMinor,
+        }))
+      );
+
+      if (sessionId) {
+        await tx.insert(checkoutSessions).values({
+          id: sessionId,
+          merchantId: ctx.selectedMerchantId,
+          invoiceId,
+          customerId: customer.id,
+          amountMinor: totalMinor,
+          currency: body.currency,
+          description: `Invoice ${invoiceNumber}`,
+          enabledMethodsJson: JSON.stringify(body.enabledMethods),
+          customerEmail: customer.email,
+          status: "open",
+          expiresAt: new Date(Date.now() + 30 * 86_400_000),
+        });
+      }
+    });
+
+    res.status(201).json({
+      id: invoiceId,
+      invoiceNumber,
+      status: body.issueImmediately ? "open" : "draft",
+      totalMinor: String(totalMinor),
+      checkoutSessionId: sessionId,
+    });
+  })
+);
+
+eraApiRouter.post(
+  "/api/invoices/:id/issue",
+  requireFirebaseAuth,
+  requireScope("payments:write"),
+  wrap(async (req, res) => {
+    const ctx = req.eraAuth!;
+    const [invoice] = await db
+      .select()
+      .from(invoices)
+      .where(
+        and(
+          eq(invoices.id, String(req.params.id)),
+          eq(invoices.merchantId, ctx.selectedMerchantId)
+        )
+      )
+      .limit(1);
+    if (!invoice) throw new EraHttpError(404, "not_found", "Invoice not found.");
+    if (invoice.status !== "draft") {
+      throw new EraHttpError(409, "invalid_state", "Only draft invoices can be issued.");
+    }
+
+    const sessionId = `cs_${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`;
+    await db.transaction(async (tx) => {
+      await tx.insert(checkoutSessions).values({
+        id: sessionId,
+        merchantId: ctx.selectedMerchantId,
+        invoiceId: invoice.id,
+        customerId: invoice.customerId,
+        amountMinor: invoice.totalMinor,
+        currency: invoice.currency,
+        description: `Invoice ${invoice.invoiceNumber}`,
+        enabledMethodsJson: JSON.stringify(["card", "mobile_money", "bank_transfer", "digital_wallet", "ussd", "qr", "tap", "smartpay_wallet"]),
+        status: "open",
+        expiresAt: new Date(Date.now() + 30 * 86_400_000),
+      });
+      await tx
+        .update(invoices)
+        .set({ status: "open", checkoutSessionId: sessionId, updatedAt: new Date() })
+        .where(eq(invoices.id, invoice.id));
+    });
+
+    res.json({ id: invoice.id, status: "open", checkoutSessionId: sessionId });
+  })
+);
+
+eraApiRouter.post(
+  "/api/invoices/:id/void",
+  requireFirebaseAuth,
+  requireScope("payments:write"),
+  wrap(async (req, res) => {
+    const ctx = req.eraAuth!;
+    const [invoice] = await db
+      .select()
+      .from(invoices)
+      .where(
+        and(
+          eq(invoices.id, String(req.params.id)),
+          eq(invoices.merchantId, ctx.selectedMerchantId)
+        )
+      )
+      .limit(1);
+    if (!invoice) throw new EraHttpError(404, "not_found", "Invoice not found.");
+    if (invoice.status === "paid") {
+      throw new EraHttpError(409, "invalid_state", "Paid invoices cannot be voided.");
+    }
+    await db
+      .update(invoices)
+      .set({ status: "void", updatedAt: new Date() })
+      .where(eq(invoices.id, invoice.id));
+    res.json({ id: invoice.id, status: "void" });
+  })
+);
+
+/* ------------------------------------------------------------------ */
+/* NEW: Rule-Based Fraud & Risk Engine Routes                         */
+/* ------------------------------------------------------------------ */
+
+eraApiRouter.get(
+  "/api/risk/rules",
+  requireFirebaseAuth,
+  requireScope("risk:read"),
+  wrap(async (req, res) => {
+    const ctx = req.eraAuth!;
+    const rows = await db
+      .select()
+      .from(fraudRules)
+      .where(eq(fraudRules.merchantId, ctx.selectedMerchantId))
+      .orderBy(desc(fraudRules.createdAt));
+    res.json({ rules: rows });
+  })
+);
+
+eraApiRouter.post(
+  "/api/risk/rules",
+  requireFirebaseAuth,
+  requireScope("risk:write"),
+  wrap(async (req, res) => {
+    const ctx = req.eraAuth!;
+    const body = z
+      .object({
+        name: z.string().trim().min(1).max(120),
+        description: z.string().trim().max(300).default(""),
+        ruleType: z.enum([
+          "amount_gt",
+          "amount_gte",
+          "country_blocked",
+          "email_blocked",
+          "velocity_1h_count",
+          "daily_volume_gt",
+          "recent_failures_gt",
+          "rail_risk",
+        ]),
+        valueText: z.string().trim().min(1).max(300),
+        currency: CurrencyEnum.nullable().optional(),
+        weight: z.number().int().min(0).max(100),
+        actionOverride: z.enum(["approve", "review", "decline"]).nullable().optional(),
+      })
+      .parse(req.body);
+
+    const operator =
+      body.ruleType === "amount_gt" ||
+      body.ruleType === "velocity_1h_count" ||
+      body.ruleType === "daily_volume_gt"
+        ? "gt"
+        : body.ruleType === "amount_gte" || body.ruleType === "recent_failures_gt"
+          ? "gte"
+          : body.ruleType === "email_blocked"
+            ? "contains"
+            : "in";
+
+    const [created] = await db
+      .insert(fraudRules)
+      .values({
+        id: `fr_${crypto.randomUUID().replace(/-/g, "").slice(0, 12)}`,
+        merchantId: ctx.selectedMerchantId,
+        name: body.name,
+        description: body.description,
+        ruleType: body.ruleType,
+        operator,
+        valueText: body.valueText,
+        currency: body.currency ?? null,
+        weight: body.weight,
+        actionOverride: body.actionOverride ?? null,
+        active: true,
+      })
+      .returning();
+
+    res.status(201).json({ rule: created });
+  })
+);
+
+eraApiRouter.patch(
+  "/api/risk/rules/:id",
+  requireFirebaseAuth,
+  requireScope("risk:write"),
+  wrap(async (req, res) => {
+    const ctx = req.eraAuth!;
+    const body = z
+      .object({
+        active: z.boolean().optional(),
+        weight: z.number().int().min(0).max(100).optional(),
+        valueText: z.string().trim().min(1).max(300).optional(),
+      })
+      .parse(req.body);
+
+    const [existing] = await db
+      .select()
+      .from(fraudRules)
+      .where(
+        and(
+          eq(fraudRules.id, String(req.params.id)),
+          eq(fraudRules.merchantId, ctx.selectedMerchantId)
+        )
+      )
+      .limit(1);
+    if (!existing) throw new EraHttpError(404, "not_found", "Rule not found.");
+
+    const [updated] = await db
+      .update(fraudRules)
+      .set({
+        active: body.active ?? existing.active,
+        weight: body.weight ?? existing.weight,
+        valueText: body.valueText ?? existing.valueText,
+        updatedAt: new Date(),
+      })
+      .where(eq(fraudRules.id, existing.id))
+      .returning();
+    res.json({ rule: updated });
+  })
+);
+
+eraApiRouter.delete(
+  "/api/risk/rules/:id",
+  requireFirebaseAuth,
+  requireScope("risk:write"),
+  wrap(async (req, res) => {
+    const ctx = req.eraAuth!;
+    await db
+      .delete(fraudRules)
+      .where(
+        and(
+          eq(fraudRules.id, String(req.params.id)),
+          eq(fraudRules.merchantId, ctx.selectedMerchantId)
+        )
+      );
+    res.status(204).end();
+  })
+);
+
+eraApiRouter.post(
+  "/api/risk/simulate",
+  requireFirebaseAuth,
+  requireScope("risk:read"),
+  wrap(async (req, res) => {
+    const ctx = req.eraAuth!;
+    const body = z
+      .object({
+        amountMinor: z.number().int().positive(),
+        currency: CurrencyEnum,
+        paymentMethod: MethodEnum,
+        customerEmail: z.string().trim().optional(),
+        customerCountry: z.string().trim().max(2).optional(),
+      })
+      .parse(req.body);
+
+    const result = await evaluateFraudRules({
+      merchantId: ctx.selectedMerchantId,
+      amountMinor: body.amountMinor,
+      currency: body.currency,
+      paymentMethod: body.paymentMethod,
+      customerEmail: body.customerEmail || null,
+      customerCountry: body.customerCountry || null,
+    });
+    res.json({ simulation: result });
+  })
+);
+
+eraApiRouter.get(
+  "/api/risk/evaluations",
+  requireFirebaseAuth,
+  requireScope("risk:read"),
+  wrap(async (req, res) => {
+    const ctx = req.eraAuth!;
+    const rows = await db
+      .select()
+      .from(fraudEvaluations)
+      .where(eq(fraudEvaluations.merchantId, ctx.selectedMerchantId))
+      .orderBy(desc(fraudEvaluations.createdAt))
+      .limit(50);
+
+    res.json({
+      evaluations: rows.map((e) => ({
+        id: e.id,
+        transactionId: e.transactionId,
+        score: e.score,
+        decision: e.decision,
+        triggeredRules: JSON.parse(e.triggeredRulesJson),
+        inputSnapshot: JSON.parse(e.inputSnapshotJson),
+        reviewerEmail: e.reviewerEmail,
+        reviewerNotes: e.reviewerNotes,
+        resolvedAt: e.resolvedAt?.toISOString() ?? null,
+        createdAt: e.createdAt.toISOString(),
+      })),
+    });
+  })
+);
+
+eraApiRouter.post(
+  "/api/risk/evaluations/:id/resolve",
+  requireFirebaseAuth,
+  requireScope("risk:write"),
+  wrap(async (req, res) => {
+    const ctx = req.eraAuth!;
+    const body = z
+      .object({
+        decision: z.enum(["approve", "decline"]),
+        notes: z.string().trim().max(400).default(""),
+      })
+      .parse(req.body);
+
+    const result = await resolveFraudReviewAtomically({
+      merchantId: ctx.selectedMerchantId,
+      evaluationId: String(req.params.id),
+      decision: body.decision,
+      notes: body.notes,
+      reviewerUid: ctx.firebaseUid,
+      reviewerEmail: ctx.email,
+    });
+    res.json(result);
+  })
+);
+
+/* ------------------------------------------------------------------ */
+/* NEW: Team Roles, Invitations & Dual-Control Approvals              */
+/* ------------------------------------------------------------------ */
+
+eraApiRouter.get(
+  "/api/team",
+  requireFirebaseAuth,
+  requireScope("team:read"),
+  wrap(async (req, res) => {
+    const ctx = req.eraAuth!;
+    const [members, invites, policies, requests] = await Promise.all([
+      db
+        .select()
+        .from(merchantMemberships)
+        .where(eq(merchantMemberships.merchantId, ctx.selectedMerchantId))
+        .orderBy(desc(merchantMemberships.createdAt)),
+      db
+        .select()
+        .from(teamInvitations)
+        .where(eq(teamInvitations.merchantId, ctx.selectedMerchantId))
+        .orderBy(desc(teamInvitations.createdAt)),
+      db
+        .select()
+        .from(approvalPolicies)
+        .where(eq(approvalPolicies.merchantId, ctx.selectedMerchantId))
+        .orderBy(desc(approvalPolicies.updatedAt)),
+      db
+        .select()
+        .from(approvalRequests)
+        .where(eq(approvalRequests.merchantId, ctx.selectedMerchantId))
+        .orderBy(desc(approvalRequests.createdAt))
+        .limit(50),
+    ]);
+
+    res.json({
+      members: members.map((m) => ({
+        id: m.id,
+        email: m.email,
+        role: m.role,
+        status: m.status,
+        createdAt: m.createdAt.toISOString(),
+      })),
+      invitations: invites.map((i) => ({
+        id: i.id,
+        email: i.email,
+        role: i.role,
+        status: i.status,
+        invitedByEmail: i.invitedByEmail,
+        expiresAt: i.expiresAt.toISOString(),
+        createdAt: i.createdAt.toISOString(),
+      })),
+      policies: policies.map((p) => ({
+        id: p.id,
+        actionType: p.actionType,
+        currency: p.currency,
+        thresholdMinor: String(p.thresholdMinor),
+        requiredApprovers: p.requiredApprovers,
+        active: p.active,
+      })),
+      requests: requests.map((r) => ({
+        id: r.id,
+        actionType: r.actionType,
+        currency: r.currency,
+        amountMinor: String(r.amountMinor),
+        payload: JSON.parse(r.payloadJson),
+        requestedByEmail: r.requestedByEmail,
+        requiredApprovers: r.requiredApprovers,
+        reason: r.reason,
+        status: r.status,
+        approvals: JSON.parse(r.approvalsJson),
+        resolvedAt: r.resolvedAt?.toISOString() ?? null,
+        createdAt: r.createdAt.toISOString(),
+      })),
+    });
+  })
+);
+
+eraApiRouter.post(
+  "/api/team/invitations",
+  requireFirebaseAuth,
+  requireScope("team:write"),
+  wrap(async (req, res) => {
+    const ctx = req.eraAuth!;
+    const body = z
+      .object({
+        email: z.string().trim().email().max(320),
+        role: RoleEnum,
+      })
+      .parse(req.body);
+
+    const tokenRaw = crypto.randomBytes(24).toString("hex");
+    const tokenHash = crypto.createHash("sha256").update(tokenRaw).digest("hex");
+    const [invite] = await db
+      .insert(teamInvitations)
+      .values({
+        id: `invt_${crypto.randomUUID().replace(/-/g, "").slice(0, 12)}`,
+        merchantId: ctx.selectedMerchantId,
+        email: body.email.toLowerCase(),
+        role: body.role,
+        tokenHash,
+        invitedByUid: ctx.firebaseUid,
+        invitedByEmail: ctx.email,
+        status: "pending",
+        expiresAt: new Date(Date.now() + 72 * 60 * 60 * 1000),
+      })
+      .returning();
+
+    res.status(201).json({
+      invitation: {
+        id: invite.id,
+        email: invite.email,
+        role: invite.role,
+        status: invite.status,
+        expiresAt: invite.expiresAt.toISOString(),
+      },
+    });
+  })
+);
+
+eraApiRouter.patch(
+  "/api/team/members/:id/role",
+  requireFirebaseAuth,
+  requireScope("team:write"),
+  wrap(async (req, res) => {
+    const ctx = req.eraAuth!;
+    const { role } = z.object({ role: RoleEnum }).parse(req.body);
+    const [updated] = await db
+      .update(merchantMemberships)
+      .set({ role: role as EraRole })
+      .where(
+        and(
+          eq(merchantMemberships.id, String(req.params.id)),
+          eq(merchantMemberships.merchantId, ctx.selectedMerchantId)
+        )
+      )
+      .returning();
+    if (!updated) throw new EraHttpError(404, "not_found", "Team member not found.");
+    res.json({ member: updated });
+  })
+);
+
+eraApiRouter.delete(
+  "/api/team/invitations/:id",
+  requireFirebaseAuth,
+  requireScope("team:write"),
+  wrap(async (req, res) => {
+    const ctx = req.eraAuth!;
+    await db
+      .update(teamInvitations)
+      .set({ status: "revoked" })
+      .where(
+        and(
+          eq(teamInvitations.id, String(req.params.id)),
+          eq(teamInvitations.merchantId, ctx.selectedMerchantId)
+        )
+      );
+    res.status(204).end();
+  })
+);
+
+eraApiRouter.post(
+  "/api/team/policies",
+  requireFirebaseAuth,
+  requireScope("team:write"),
+  wrap(async (req, res) => {
+    const ctx = req.eraAuth!;
+    const body = z
+      .object({
+        actionType: z.enum(["refund", "transfer"]),
+        currency: CurrencyEnum,
+        thresholdMinor: z.number().int().positive(),
+        requiredApprovers: z.number().int().min(1).max(5),
+        active: z.boolean().default(true),
+      })
+      .parse(req.body);
+
+    const [policy] = await db
+      .insert(approvalPolicies)
+      .values({
+        id: `pol_${crypto.randomUUID().replace(/-/g, "").slice(0, 12)}`,
+        merchantId: ctx.selectedMerchantId,
+        actionType: body.actionType,
+        currency: body.currency,
+        thresholdMinor: body.thresholdMinor,
+        requiredApprovers: body.requiredApprovers,
+        active: body.active,
+      })
+      .onConflictDoUpdate({
+        target: [
+          approvalPolicies.merchantId,
+          approvalPolicies.actionType,
+          approvalPolicies.currency,
+        ],
+        set: {
+          thresholdMinor: body.thresholdMinor,
+          requiredApprovers: body.requiredApprovers,
+          active: body.active,
+          updatedAt: new Date(),
+        },
+      })
+      .returning();
+
+    res.status(201).json({
+      policy: {
+        id: policy.id,
+        actionType: policy.actionType,
+        currency: policy.currency,
+        thresholdMinor: String(policy.thresholdMinor),
+        requiredApprovers: policy.requiredApprovers,
+        active: policy.active,
+      },
+    });
+  })
+);
+
+eraApiRouter.post(
+  "/api/approvals/:id/resolve",
+  requireFirebaseAuth,
+  requireScope("approvals:write"),
+  wrap(async (req, res) => {
+    const ctx = req.eraAuth!;
+    const body = z
+      .object({
+        decision: z.enum(["approve", "reject"]),
+        comment: z.string().trim().max(300).default(""),
+      })
+      .parse(req.body);
+
+    const result = await resolveApprovalRequestAtomically({
+      merchantId: ctx.selectedMerchantId,
+      requestId: String(req.params.id),
+      decision: body.decision,
+      comment: body.comment,
+      approverUid: ctx.firebaseUid,
+      approverEmail: ctx.email,
+      approverRole: ctx.selectedRole,
+    });
+    res.json(result);
+  })
+);

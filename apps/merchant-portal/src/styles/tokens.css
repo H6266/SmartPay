@@ -1,15 +1,69 @@
 :root {
-  --era-primary-900: #103b2e;
-  --era-primary-700: #176b4d;
-  --era-primary-600: #27845f;
-  --era-neutral-950: #17251f;
-  --era-neutral-700: #748078;
-  --era-border: #e7ece9;
-  --era-bg: #f7f9f8;
-  --era-success: #198754;
-  --era-warning: #b7791f;
-  --era-error: #c2413b;
+  --sp-obsidian: #08101e;
+  --sp-navy: #0a1426;
+  --sp-navy-elevated: #0f1a2e;
+  --sp-navy-border: #1b2b44;
+  --sp-emerald: #10b981;
+  --sp-emerald-dark: #059669;
+  --sp-cyan: #06b6d4;
+  --sp-cyan-dark: #0891b2;
+
+  /* Swiss-banking crisp light workspace defaults */
+  --sp-bg: #f7f8fa;
+  --sp-surface: #ffffff;
+  --sp-surface-muted: #f1f4f8;
+  --sp-surface-hover: #eaedf3;
+  --sp-border: #e2e8f0;
+  --sp-border-subtle: #edf1f6;
+  --sp-ink: #0b1220;
+  --sp-ink-secondary: #334155;
+  --sp-ink-muted: #64748b;
+  --sp-ink-faint: #94a3b8;
+  --sp-topbar-bg: rgba(255, 255, 255, 0.96);
+
+  /* Backward-compatible semantic aliases */
+  --era-primary-900: #0a1628;
+  --era-primary-700: #059669;
+  --era-primary-600: #10b981;
+  --era-navy: #0a1426;
+  --era-navy-deep: #08101e;
+  --era-emerald: #10b981;
+  --era-emerald-dark: #059669;
+  --era-neutral-950: var(--sp-ink);
+  --era-neutral-700: var(--sp-ink-muted);
+  --era-ink: var(--sp-ink);
+  --era-surface: var(--sp-bg);
+  --era-border: var(--sp-border);
+  --era-bg: var(--sp-bg);
+  --era-success: #059669;
+  --era-warning: #d97706;
+  --era-error: #dc2626;
   --era-radius-sm: 8px;
   --era-radius-md: 12px;
-  --era-shadow-card: 0 1px 2px rgba(16, 59, 46, 0.04), 0 8px 24px rgba(16, 59, 46, 0.04);
+  --era-shadow-card: 0 1px 2px rgba(8, 16, 30, 0.04), 0 4px 14px rgba(8, 16, 30, 0.03);
+}
+
+.dark {
+  --sp-bg: #08101e;
+  --sp-surface: #0f1a2e;
+  --sp-surface-muted: #132138;
+  --sp-surface-hover: #182946;
+  --sp-border: #1e2d45;
+  --sp-border-subtle: #16243b;
+  --sp-ink: #f1f5f9;
+  --sp-ink-secondary: #cbd5e1;
+  --sp-ink-muted: #94a3b8;
+  --sp-ink-faint: #64748b;
+  --sp-topbar-bg: rgba(8, 16, 30, 0.9);
+
+  --era-primary-900: #f1f5f9;
+  --era-primary-700: #10b981;
+  --era-primary-600: #34d399;
+  --era-neutral-950: var(--sp-ink);
+  --era-neutral-700: var(--sp-ink-muted);
+  --era-ink: var(--sp-ink);
+  --era-surface: var(--sp-bg);
+  --era-border: var(--sp-border);
+  --era-bg: var(--sp-bg);
+  --era-shadow-card: 0 1px 2px rgba(0, 0, 0, 0.28);
 }

@@ -1,10 +1,11 @@
-import { useState, useEffect } from "react";
-import { Mail, ArrowRight, Loader2 } from "lucide-react";
-import { useNavigate, useLocation, useSearchParams } from "react-router-dom";
+import { useEffect, useRef, useState } from "react";
+import { ArrowRight, Loader2 } from "lucide-react";
+import { useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import { useQueryClient } from "@tanstack/react-query";
 import { portalApi, type AuthVerifyOtpRequest } from "../../api";
-import "../../features/auth/auth.css";
+import { AuthSplitShell } from "../../components/auth/AuthSplitShell";
 import { getPublicAuthLinks } from "./auth-links";
+import "./auth.css";
 
 const OTP_LENGTH = 6;
 
@@ -14,7 +15,7 @@ type OtpState = {
 } | null;
 
 export default function OtpVerifyPage() {
-  const [code, setCode] = useState("");
+  const [digits, setDigits] = useState<string[]>(Array(OTP_LENGTH).fill(""));
   const [email, setEmail] = useState("");
   const [purpose, setPurpose] = useState<"login" | "signup">("login");
   const [error, setError] = useState("");
@@ -22,37 +23,76 @@ export default function OtpVerifyPage() {
   const [signupHasMembership, setSignupHasMembership] = useState<boolean | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [isResending, setIsResending] = useState(false);
-  const [resendEnabled, setResendEnabled] = useState(false);
   const [resendCountdown, setResendCountdown] = useState(0);
+
+  const inputsRef = useRef<Array<HTMLInputElement | null>>([]);
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const location = useLocation();
   const [searchParams] = useSearchParams();
   const supportUrl = getPublicAuthLinks().supportUrl;
 
+  const code = digits.join("");
+
   useEffect(() => {
     const state = location.state as OtpState;
-    const emailFromState = state?.email ?? searchParams.get("email") ?? "";
-    const purposeFromState = state?.purpose ??
-      (searchParams.get("purpose") as "login" | "signup") ??
-      "login";
-    setEmail(emailFromState);
-    setPurpose(purposeFromState);
-  }, [location, searchParams]);
+    setEmail(state?.email ?? searchParams.get("email") ?? "");
+    setPurpose(
+      state?.purpose ?? (searchParams.get("purpose") as "login" | "signup") ?? "login"
+    );
+  }, [location.state, searchParams]);
 
-  const handleOtpChange = (value: string) => {
+  useEffect(() => {
+    if (resendCountdown <= 0) return;
+    const timer = window.setInterval(() => {
+      setResendCountdown((c) => Math.max(0, c - 1));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [resendCountdown]);
+
+  const setDigitAt = (index: number, raw: string) => {
     setError("");
-    setCode(value.replace(/\D/g, "").slice(0, OTP_LENGTH));
+    const cleaned = raw.replace(/\D/g, "");
+    if (!cleaned) {
+      setDigits((prev) => {
+        const next = [...prev];
+        next[index] = "";
+        return next;
+      });
+      return;
+    }
+    setDigits((prev) => {
+      const next = [...prev];
+      const chars = cleaned.slice(0, OTP_LENGTH - index).split("");
+      chars.forEach((char, offset) => {
+        next[index + offset] = char;
+      });
+      const targetIndex = Math.min(index + chars.length, OTP_LENGTH - 1);
+      window.requestAnimationFrame(() => inputsRef.current[targetIndex]?.focus());
+      return next;
+    });
   };
 
-  const handleCodeInput = (e: React.ChangeEvent<HTMLInputElement>) => {
-    handleOtpChange(e.target.value);
+  const handleKeyDown = (index: number, event: React.KeyboardEvent<HTMLInputElement>) => {
+    if (event.key === "Backspace" && !digits[index] && index > 0) {
+      inputsRef.current[index - 1]?.focus();
+    } else if (event.key === "ArrowLeft" && index > 0) {
+      inputsRef.current[index - 1]?.focus();
+    } else if (event.key === "ArrowRight" && index < OTP_LENGTH - 1) {
+      inputsRef.current[index + 1]?.focus();
+    }
   };
 
-  const handlePaste = (e: React.ClipboardEvent<HTMLInputElement>) => {
-    e.preventDefault();
-    const pasted = e.clipboardData.getData("text");
-    handleOtpChange(pasted);
+  const handlePaste = (event: React.ClipboardEvent<HTMLInputElement>) => {
+    event.preventDefault();
+    const pasted = event.clipboardData.getData("text").replace(/\D/g, "").slice(0, OTP_LENGTH);
+    if (!pasted) return;
+    const next = Array(OTP_LENGTH).fill("");
+    pasted.split("").forEach((char, idx) => {
+      next[idx] = char;
+    });
+    setDigits(next);
+    inputsRef.current[Math.min(pasted.length, OTP_LENGTH - 1)]?.focus();
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -60,7 +100,7 @@ export default function OtpVerifyPage() {
     setError("");
     setStatus("");
     if (code.length !== OTP_LENGTH) {
-      setError("Please enter a complete 6-digit code.");
+      setError("Enter the complete 6-digit verification code.");
       return;
     }
     setIsSubmitting(true);
@@ -73,155 +113,121 @@ export default function OtpVerifyPage() {
         return;
       }
 
-      if (purpose === "signup") {
-        if (result.emailVerified && result.sessionCreated) {
+      if (result.sessionCreated) {
+        if (purpose === "signup") {
           setSignupHasMembership(result.hasMembership ?? false);
-          await queryClient.invalidateQueries({ queryKey: ["portal-session"] });
-          navigate(result.onboardingRequired ? "/onboarding" : "/");
-          return;
         }
-      }
-
-      if (purpose === "login" && result.sessionCreated) {
         await queryClient.invalidateQueries({ queryKey: ["portal-session"] });
         navigate(result.onboardingRequired ? "/onboarding" : "/");
         return;
       }
 
       setError(result.message || "Verification failed. Please try again.");
-    } catch (err: unknown) {
-      const message =
-        err instanceof Error ? err.message : "Verification failed. Please try again.";
-      setError(message);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Verification failed. Please try again.");
     } finally {
       setIsSubmitting(false);
     }
   };
 
   const handleResend = async () => {
+    if (!email || resendCountdown > 0) return;
     setError("");
     setStatus("");
-    setResendEnabled(false);
     setResendCountdown(60);
     setIsResending(true);
     try {
       await portalApi.resendOtp({ email, purpose });
-      setStatus("A new verification code was requested. Check your inbox.");
-    } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : "The code could not be resent. Please try again.");
+      setStatus("A new 6-digit verification code was requested. Check your inbox.");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "The code could not be resent.");
     } finally {
       setIsResending(false);
     }
   };
 
-  const handleBack = () => {
-    navigate(-1);
-  };
-
-  useEffect(() => {
-    const timer = setInterval(() => {
-      if (resendCountdown > 0) {
-        setResendCountdown((c) => c - 1);
-      } else {
-        setResendEnabled(true);
-        clearInterval(timer);
-      }
-    }, 1000);
-    return () => clearInterval(timer);
-  }, [resendCountdown]);
-
   return (
-    <main className="auth-page" aria-label="Verify your email address">
-      <div className="auth-card">
-        <div className="auth-brand">
-          <div className="auth-brand-mark">E</div>
-          <span>ERA</span>
-        </div>
-        <div className="auth-eyebrow">MERCHANT PORTAL</div>
-        <h1>
-          {purpose === "login" ? "Enter your code" : "Verify your email"}
-        </h1>
-        <p className="subtitle">
-          We sent a 6-digit code to <strong>{email}</strong>. Enter it below to continue.
-        </p>
+    <AuthSplitShell ariaLabel="Verify your SmartPay code">
+      <p className="sp-auth-eyebrow">One-Time Verification</p>
+      <h1>{purpose === "login" ? "Enter verification code" : "Verify your email"}</h1>
+      <p className="sp-auth-subtitle">
+        We sent a 6-digit code to <strong>{email || "your email address"}</strong>. Paste or type it below.
+      </p>
 
-        {error && (
-          <div className="auth-notice auth-notice-error" role="alert">
-            {error}
-          </div>
-        )}
-        {status && (
-          <div className="auth-notice auth-notice-success" role="status">
-            {status}
-          </div>
-        )}
+      {error && <div className="auth-notice auth-notice-error" role="alert">{error}</div>}
+      {status && <div className="auth-notice auth-notice-success" role="status">{status}</div>}
 
-        <form onSubmit={handleSubmit} noValidate>
-          <div className="auth-field" style={{ position: "relative" }}>
-            <label htmlFor="otp-code">Verification code</label>
-            <Mail className="auth-field-icon" aria-hidden="true" />
+      <form onSubmit={handleSubmit} noValidate>
+        <div className="sp-otp-grid" role="group" aria-label="6-digit verification code">
+          {digits.map((digit, index) => (
             <input
-              id="otp-code"
+              key={index}
+              ref={(el) => {
+                inputsRef.current[index] = el;
+              }}
               type="text"
               inputMode="numeric"
-              autoComplete="one-time-code"
+              autoComplete={index === 0 ? "one-time-code" : "off"}
               maxLength={OTP_LENGTH}
-              value={code}
-              onChange={handleCodeInput}
+              value={digit}
+              onChange={(e) => setDigitAt(index, e.target.value)}
+              onKeyDown={(e) => handleKeyDown(index, e)}
               onPaste={handlePaste}
-              placeholder={`••••••`}
-              aria-invalid={!!error}
               disabled={isSubmitting}
+              aria-label={`Digit ${index + 1}`}
+              className="sp-otp-box"
             />
-          </div>
-
-          <button
-            type="submit"
-            className="auth-button"
-            disabled={isSubmitting || code.length !== OTP_LENGTH}
-          >
-            {isSubmitting ? (
-              <>
-                <Loader2 className="auth-spinner" size={16} aria-hidden="true" />
-                Verifying…
-              </>
-            ) : (
-              <>
-                Verify <ArrowRight size={16} />
-              </>
-            )}
-          </button>
-        </form>
-
-        <div className="auth-divider">
-          <span>Didn't receive a code?</span>
+          ))}
         </div>
 
+        <button type="submit" className="auth-button" disabled={isSubmitting || code.length !== OTP_LENGTH}>
+          {isSubmitting ? (
+            <>
+              <Loader2 className="animate-spin" size={16} aria-hidden="true" />
+              Verifying…
+            </>
+          ) : (
+            <>
+              Verify &amp; continue <ArrowRight size={16} />
+            </>
+          )}
+        </button>
+      </form>
+
+      <div className="auth-divider">
+        <span>Didn&apos;t receive a code?</span>
+      </div>
+
+      <p className="auth-footer">
         <button
           type="button"
           className="auth-link"
-          onClick={handleResend}
-          disabled={!resendEnabled || isResending}
+          onClick={() => void handleResend()}
+          disabled={resendCountdown > 0 || isResending || !email}
         >
-          {isResending ? "Resending…" : resendEnabled ? "Resend code" : `Resend code in ${resendCountdown}s`}
+          {isResending
+            ? "Resending…"
+            : resendCountdown > 0
+              ? `Resend code in ${resendCountdown}s`
+              : "Resend 6-digit code"}
         </button>
+      </p>
 
-        <p className="auth-footer">
-          {purpose === "signup" && status && signupHasMembership ? (
-            <button className="auth-link" type="button" onClick={() => navigate("/login")}>
-              Continue to sign in
-            </button>
-          ) : purpose === "signup" && status && supportUrl ? (
-            <a className="auth-link" href={supportUrl} target="_blank" rel="noreferrer">
-              Contact ERA support
-            </a>
-          ) : (
-            <button className="auth-link" type="button" onClick={handleBack}>
-              ← Back
-            </button>
-          )}
-        </p>
-      </div>
-    </main>
+      <p className="auth-footer">
+        {purpose === "signup" && status && signupHasMembership ? (
+          <button className="auth-link" type="button" onClick={() => navigate("/login")}>
+            Continue to sign in
+          </button>
+        ) : purpose === "signup" && status && supportUrl ? (
+          <a className="auth-link" href={supportUrl} target="_blank" rel="noreferrer">
+            Contact SmartPay support
+          </a>
+        ) : (
+          <button className="auth-link" type="button" onClick={() => navigate(-1)}>
+            ← Back
+          </button>
+        )}
+      </p>
+    </AuthSplitShell>
   );
 }

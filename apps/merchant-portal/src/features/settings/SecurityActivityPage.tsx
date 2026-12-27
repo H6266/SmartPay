@@ -167,7 +167,7 @@ export default function SecurityActivityPage() {
       const optionsJSON = await portalApi.getWebAuthnRegistrationOptions(session.csrfToken);
       const response = await startRegistration({ optionsJSON });
       await portalApi.verifyWebAuthnRegistration("Passkey", response, session.csrfToken);
-      setSecurityStatus("Passkey added and verified. ERA will require it as a second factor at sign-in.");
+      setSecurityStatus("Passkey added and verified. SmartPay will require it as a second factor at sign-in.");
       await queryClient.invalidateQueries({ queryKey: ["portal-mfa-methods"] });
     } catch (error) {
       setSecurityError(error instanceof Error ? error.message : "Passkey registration failed.");
@@ -195,7 +195,7 @@ export default function SecurityActivityPage() {
       <Card>
         <CardHeader
           title="Sign-in methods"
-          description="Linking requires an active ERA session. Keep another recovery method before unlinking a provider."
+          description="Linking requires an active SmartPay session. Keep another recovery method before unlinking a provider."
         />
         {identitiesQuery.isError && (
           <div className="table-state table-error" role="alert">{identitiesQuery.error.message}</div>

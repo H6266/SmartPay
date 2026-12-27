@@ -29,7 +29,7 @@ import {
 import { MerchantPageQuerySchema } from "../lib/schemas.js";
 import { apiResponse, apiError } from "../middleware/api-response.js";
 
-const router = Router();
+const router: Router = Router();
 
 const deps: PlatformDeps = buildPlatform();
 const { authPool } = deps;

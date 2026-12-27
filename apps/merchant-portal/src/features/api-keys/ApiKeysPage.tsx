@@ -52,7 +52,13 @@ const scopeLabels: Record<ApiScope, string> = {
   "api_keys:read": "Read API keys",
   "api_keys:write": "Manage API keys",
   "operations:read": "Read business operations",
-  "operations:write": "Manage business operations"
+  "operations:write": "Manage business operations",
+  "risk:read": "Read risk rules and evaluations",
+  "risk:write": "Manage risk rules and reviews",
+  "team:read": "Read team and invitations",
+  "team:write": "Manage team and approval policies",
+  "approvals:read": "Read approval requests",
+  "approvals:write": "Approve or reject requests"
 };
 
 function formatDate(value: string | null): string {
@@ -146,7 +152,7 @@ export default function ApiKeysPage() {
 
       <div className="notice notice-info key-security-note">
         <div className="notice-icon"><Shield size={17} /></div>
-        <div><strong>Keep secret keys on your server</strong><p>ERA never stores or displays a key secret again after creation or rotation. Do not put keys in browser code or public repositories.</p></div>
+        <div><strong>Keep secret keys on your server</strong><p>SmartPay never stores or displays a key secret again after creation or rotation. Do not put keys in browser code or public repositories.</p></div>
       </div>
 
       {(createMutation.isError || rotateMutation.isError || revokeMutation.isError) && (
@@ -173,7 +179,7 @@ export default function ApiKeysPage() {
             </div>
             {errors.scopes && <span className="field-error">{errors.scopes.message}</span>}
           </fieldset>
-          <div className="form-actions"><span>Permissions are enforced by ERA on every request.</span><button className="button button-primary" type="submit" disabled={createMutation.isPending}>{createMutation.isPending ? "Creating…" : "Create key"}</button></div>
+          <div className="form-actions"><span>Permissions are enforced by SmartPay on every request.</span><button className="button button-primary" type="submit" disabled={createMutation.isPending}>{createMutation.isPending ? "Creating…" : "Create key"}</button></div>
         </form>
       )}
 

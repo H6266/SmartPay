@@ -95,7 +95,7 @@ const OIDC_PROVIDER_ENVIRONMENT_VARIABLES: Record<OidcProviderLiteral, readonly 
 
 const oidcConfigurationPromises = new Map<string, Promise<OidcConfiguration>>();
 
-const app = express();
+const app: express.Express = express();
 app.use(helmet());
 app.use(cors({ exposedHeaders: ["x-request-id"] }));
 app.use(pinoHttp({

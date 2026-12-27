@@ -31,7 +31,7 @@ import { buildPlatform } from "../lib/di.js";
 import { apiResponse, apiError } from "../middleware/api-response.js";
 import { randomUUID } from "node:crypto";
 
-const router = Router();
+const router: Router = Router();
 
 /* ------------------------------------------------------------------ */
 /* DI                                                                 */

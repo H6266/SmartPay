@@ -31,7 +31,7 @@ import { buildPlatform } from "../lib/di.js";
 import { getAuthContext, requireAuth, requireScope } from "../lib/auth.js";
 import { apiResponse, apiError } from "../middleware/api-response.js";
 
-const router = Router();
+const router: Router = Router();
 
 /* ------------------------------------------------------------------ */
 /* DI                                                                 */

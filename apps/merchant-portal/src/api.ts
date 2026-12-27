@@ -4,6 +4,17 @@ import type {
   PublicKeyCredentialRequestOptionsJSON,
   RegistrationResponseJSON,
 } from "@simplewebauthn/browser";
+import { getFirebaseIdToken } from "./lib/firebase";
+
+let activeMerchantId: string | null = null;
+
+export function setActiveMerchantId(merchantId: string | null): void {
+  activeMerchantId = merchantId;
+}
+
+export function getActiveMerchantId(): string | null {
+  return activeMerchantId;
+}
 
 export interface MerchantMembership {
   merchantId: string;
@@ -379,7 +390,13 @@ export type ApiScope =
   | "operations:write"
   | "settlements:read"
   | "api_keys:read"
-  | "api_keys:write";
+  | "api_keys:write"
+  | "risk:read"
+  | "risk:write"
+  | "team:read"
+  | "team:write"
+  | "approvals:read"
+  | "approvals:write";
 
 export interface ApiKeyRecord {
   id: string;
@@ -487,8 +504,405 @@ export interface TransactionListItem {
   failureReason: string | null;
 }
 
-export type SupportedCurrency = "USD" | "NGN" | "GHS" | "KES" | "UGX" | "ZAR";
-export type SupportedPaymentMethod = "card" | "bank_transfer" | "mobile_money" | "ussd" | "qr" | "tap";
+export type SupportedCurrency = "USD" | "EUR" | "GBP" | "NGN" | "GHS" | "KES" | "UGX" | "ZAR";
+export type SupportedPaymentMethod =
+  | "card"
+  | "mobile_money"
+  | "bank_transfer"
+  | "digital_wallet"
+  | "ussd"
+  | "qr"
+  | "tap"
+  | "smartpay_wallet";
+
+export interface PaymentSubProvider {
+  id: string;
+  label: string;
+  region: string;
+  feeBps: number;
+  settlementHint: string;
+}
+
+export interface PaymentRailDefinition {
+  id: SupportedPaymentMethod;
+  label: string;
+  shortLabel: string;
+  description: string;
+  supportsRecharge: boolean;
+  supportsPayout: boolean;
+  supportsCheckout: boolean;
+  subProviders: PaymentSubProvider[];
+  mode: "live" | "sandbox";
+}
+
+export interface WalletRecord {
+  id: string;
+  walletNumber: string;
+  merchantId: string;
+  ownerType: "merchant" | "customer";
+  customerId: string | null;
+  currency: SupportedCurrency;
+  label: string;
+  availableMinor: string;
+  pendingMinor: string;
+  reservedMinor: string;
+  status: "active" | "frozen" | "closed";
+  isPrimary: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface WalletLedgerEntry {
+  id: string;
+  walletId: string;
+  journalId: string;
+  entryType: string;
+  direction: "credit" | "debit";
+  amountMinor: string;
+  balanceAfterMinor: string;
+  currency: SupportedCurrency;
+  counterparty: string;
+  rail: string | null;
+  subProvider: string | null;
+  description: string;
+  reference: string;
+  actorEmail: string;
+  createdAt: string;
+}
+
+export interface WalletHoldRecord {
+  id: string;
+  walletId: string;
+  amountMinor: string;
+  currency: SupportedCurrency;
+  reason: string;
+  status: "active" | "released" | "captured";
+  createdAt: string;
+}
+
+export interface WalletRechargeRecord {
+  id: string;
+  walletId: string;
+  amountMinor: string;
+  feeMinor: string;
+  netCreditedMinor: string;
+  currency: SupportedCurrency;
+  paymentMethod: SupportedPaymentMethod;
+  subProvider: string;
+  provider: string;
+  mode: "live" | "sandbox";
+  status: string;
+  accountHint: string | null;
+  externalReference: string | null;
+  journalId: string | null;
+  fraudScore: number | null;
+  fraudDecision: string | null;
+  createdByEmail: string;
+  createdAt: string;
+}
+
+export interface WalletTransferRecord {
+  id: string;
+  merchantId: string;
+  sourceWalletId: string;
+  destinationWalletId: string | null;
+  beneficiaryId: string | null;
+  transferType: string;
+  bulkBatchId: string | null;
+  destinationLabel: string;
+  destinationRail: string;
+  destinationSubProvider: string | null;
+  amountMinor: string;
+  feeMinor: string;
+  currency: SupportedCurrency;
+  targetCurrency: SupportedCurrency | null;
+  convertedAmountMinor: string | null;
+  fxRateText: string | null;
+  scheduleKind: "instant" | "scheduled" | "recurring";
+  scheduledFor: string | null;
+  recurrenceRule: string | null;
+  memo: string;
+  status: string;
+  journalId: string | null;
+  approvalRequestId: string | null;
+  createdByEmail: string;
+  createdAt: string;
+  executedAt: string | null;
+}
+
+export interface WalletBeneficiaryRecord {
+  id: string;
+  label: string;
+  beneficiaryType: "smartpay_wallet" | "bank_account" | "mobile_money";
+  currency: SupportedCurrency;
+  provider: string;
+  accountNumber: string;
+  routingCode: string | null;
+  country: string;
+  verified: boolean;
+  createdAt: string;
+}
+
+export interface WalletFxQuote {
+  sourceCurrency: SupportedCurrency;
+  targetCurrency: SupportedCurrency;
+  sourceAmountMinor: string;
+  rateText: string;
+  feeMinor: string;
+  targetAmountMinor: string;
+}
+
+export interface WalletFxConversionRecord {
+  id: string;
+  sourceCurrency: SupportedCurrency;
+  targetCurrency: SupportedCurrency;
+  sourceAmountMinor: string;
+  feeMinor: string;
+  rateText: string;
+  targetAmountMinor: string;
+  journalId: string;
+  actorEmail?: string;
+  createdAt: string;
+}
+
+export interface WalletPaymentRequestRecord {
+  id: string;
+  recipientWalletId: string;
+  token: string;
+  title: string;
+  description: string;
+  amountMinor: string;
+  currency: SupportedCurrency;
+  status: "pending" | "paid" | "cancelled";
+  paidByWalletId?: string | null;
+  paidTransferId?: string | null;
+  createdAt: string;
+  paidAt?: string | null;
+}
+
+export interface LedgerEntryRecord {
+  id: string;
+  transactionId: string | null;
+  account: string;
+  debitMinor: string;
+  creditMinor: string;
+  currency: string;
+  reference: string | null;
+  postingReference: string | null;
+  createdAt: string;
+}
+
+export interface MerchantBalanceRecord {
+  currency: string;
+  availableMinor: string;
+  pendingMinor: string;
+  reservedMinor: string;
+  settledMinor: string;
+  refundedMinor: string;
+}
+
+export interface PaymentLinkRecord {
+  id: string;
+  slug: string;
+  title: string;
+  description: string | null;
+  amountMinor: string | null;
+  currency: SupportedCurrency;
+  enabledMethods: SupportedPaymentMethod[];
+  reusable: boolean;
+  active: boolean;
+  paymentCount: number;
+  expiresAt: string | null;
+  createdAt: string;
+}
+
+export interface CheckoutSessionRecord {
+  id: string;
+  amountMinor: string;
+  currency: SupportedCurrency;
+  description: string;
+  enabledMethods: SupportedPaymentMethod[];
+  status: string;
+  transactionId?: string | null;
+  invoiceId?: string | null;
+  expiresAt: string;
+  completedAt?: string | null;
+  createdAt?: string;
+  checkoutPath?: string;
+}
+
+export interface PublicCheckoutSession {
+  id: string;
+  merchantName: string;
+  environment: "sandbox" | "live";
+  amountMinor: string;
+  currency: SupportedCurrency;
+  description: string;
+  enabledMethods: SupportedPaymentMethod[];
+  status: string;
+  transactionId: string | null;
+  customerEmail: string | null;
+  expiresAt: string;
+}
+
+export interface PublicPaymentLink {
+  id: string;
+  slug: string;
+  merchantName: string;
+  environment: "sandbox" | "live";
+  title: string;
+  description: string | null;
+  amountMinor: string | null;
+  currency: SupportedCurrency;
+  enabledMethods: SupportedPaymentMethod[];
+  active: boolean;
+  expired: boolean;
+}
+
+export interface CustomerRecord {
+  id: string;
+  name: string;
+  email: string;
+  phone: string | null;
+  country: string;
+  createdAt: string;
+}
+
+export interface InvoiceItemRecord {
+  id: string;
+  description: string;
+  quantity: number;
+  unitPriceMinor: string;
+  lineTotalMinor: string;
+}
+
+export interface InvoiceRecord {
+  id: string;
+  invoiceNumber: string;
+  customerId: string;
+  customerName: string;
+  customerEmail: string;
+  currency: SupportedCurrency;
+  dueDate: string;
+  subtotalMinor: string;
+  taxRateBps: number;
+  taxMinor: string;
+  totalMinor: string;
+  status: "draft" | "open" | "paid" | "void";
+  checkoutSessionId: string | null;
+  notes: string | null;
+  paidAt: string | null;
+  createdAt: string;
+  items: InvoiceItemRecord[];
+}
+
+export type FraudRuleType =
+  | "amount_gt"
+  | "amount_gte"
+  | "country_blocked"
+  | "email_blocked"
+  | "velocity_1h_count"
+  | "daily_volume_gt"
+  | "recent_failures_gt"
+  | "rail_risk";
+
+export interface FraudRuleRecord {
+  id: string;
+  name: string;
+  description: string;
+  ruleType: FraudRuleType;
+  operator: string;
+  valueText: string;
+  currency: SupportedCurrency | null;
+  weight: number;
+  actionOverride: "approve" | "review" | "decline" | null;
+  active: boolean;
+  createdAt: string;
+}
+
+export interface FraudTriggeredRule {
+  ruleId: string;
+  name: string;
+  ruleType: string;
+  weight: number;
+  actionOverride: "approve" | "review" | "decline" | null;
+  reason: string;
+}
+
+export interface FraudSimulationResult {
+  score: number;
+  decision: "approve" | "review" | "decline";
+  triggeredRules: FraudTriggeredRule[];
+  velocity: {
+    txnsLastHour: number;
+    failuresLast30m: number;
+    dailyVolumeMinor: number;
+  };
+}
+
+export interface FraudEvaluationRecord {
+  id: string;
+  transactionId: string;
+  score: number;
+  decision: "approve" | "review" | "decline";
+  triggeredRules: FraudTriggeredRule[];
+  inputSnapshot: Record<string, unknown>;
+  reviewerEmail: string | null;
+  reviewerNotes: string | null;
+  resolvedAt: string | null;
+  createdAt: string;
+}
+
+export interface TeamMemberRecord {
+  id: string;
+  email: string;
+  role: MerchantMembership["role"];
+  status: string;
+  createdAt: string;
+}
+
+export interface TeamInvitationRecord {
+  id: string;
+  email: string;
+  role: MerchantMembership["role"];
+  status: string;
+  invitedByEmail: string;
+  expiresAt: string;
+  createdAt: string;
+}
+
+export interface ApprovalPolicyRecord {
+  id: string;
+  actionType: "refund" | "transfer";
+  currency: SupportedCurrency;
+  thresholdMinor: string;
+  requiredApprovers: number;
+  active: boolean;
+}
+
+export interface ApprovalEntry {
+  uid: string;
+  email: string;
+  role: string;
+  decision: "approve" | "reject";
+  comment: string;
+  at: string;
+}
+
+export interface ApprovalRequestRecord {
+  id: string;
+  actionType: "refund" | "transfer";
+  currency: SupportedCurrency;
+  amountMinor: string;
+  payload: Record<string, unknown>;
+  requestedByEmail: string;
+  requiredApprovers: number;
+  reason: string;
+  status: "pending" | "approved" | "rejected";
+  approvals: ApprovalEntry[];
+  resolvedAt: string | null;
+  createdAt: string;
+}
 
 export interface PaymentInitiationResult {
   transactionId: string;
@@ -637,6 +1051,15 @@ async function request<T>(
     headers.set("Content-Type", "application/json");
   }
   if (csrfToken) headers.set("X-CSRF-Token", csrfToken);
+  if (activeMerchantId && !headers.has("X-Merchant-Id")) {
+    headers.set("X-Merchant-Id", activeMerchantId);
+  }
+  if (!path.startsWith("/api/public/") && !headers.has("Authorization")) {
+    const idToken = await getFirebaseIdToken();
+    if (idToken) {
+      headers.set("Authorization", `Bearer ${idToken}`);
+    }
+  }
 
   const response = await fetch(path, {
     ...options,
@@ -1136,4 +1559,371 @@ export const portalApi = {
     }),
   getOnboardingStatus: () =>
     request<{ onboarding: OnboardingStatus }>("/v1/auth/onboarding-status"),
+  getLedger: () =>
+    request<{ entries: LedgerEntryRecord[]; balances: MerchantBalanceRecord[] }>("/api/ledger"),
+  getPaymentLinks: async () =>
+    (await request<{ links: PaymentLinkRecord[] }>("/api/payment-links")).links,
+  createPaymentLink: async (body: {
+    title: string;
+    description?: string;
+    amountMinor: number | null;
+    currency: SupportedCurrency;
+    enabledMethods: SupportedPaymentMethod[];
+    reusable: boolean;
+    expiresInDays?: number | null;
+  }) =>
+    (await request<{ link: PaymentLinkRecord }>("/api/payment-links", {
+      method: "POST",
+      body: JSON.stringify(body),
+    })).link,
+  togglePaymentLink: (id: string, active: boolean) =>
+    request<{ id: string; active: boolean }>(`/api/payment-links/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: JSON.stringify({ active }),
+    }),
+  getCheckoutSessions: async () =>
+    (await request<{ sessions: CheckoutSessionRecord[] }>("/api/checkout-sessions")).sessions,
+  createCheckoutSession: async (body: {
+    amountMinor: number;
+    currency: SupportedCurrency;
+    description: string;
+    enabledMethods: SupportedPaymentMethod[];
+    customerEmail?: string;
+    expiresInMinutes: number;
+  }) =>
+    (await request<{ session: CheckoutSessionRecord }>("/api/checkout-sessions", {
+      method: "POST",
+      body: JSON.stringify(body),
+    })).session,
+  getPublicCheckout: async (sessionId: string) =>
+    (await request<{ session: PublicCheckoutSession }>(`/api/public/checkout/${encodeURIComponent(sessionId)}`)).session,
+  payPublicCheckout: (
+    sessionId: string,
+    body: {
+      paymentMethod: SupportedPaymentMethod;
+      customerEmail: string;
+      customerCountry: string;
+      idempotencyKey?: string;
+    }
+  ) =>
+    request<{ result: PaymentInitiationResult & { fraudScore?: number; fraudDecision?: string }; fromCache: boolean }>(
+      `/api/public/checkout/${encodeURIComponent(sessionId)}/pay`,
+      { method: "POST", body: JSON.stringify(body) }
+    ),
+  getPublicPaymentLink: async (slug: string) =>
+    (await request<{ link: PublicPaymentLink }>(`/api/public/pay/${encodeURIComponent(slug)}`)).link,
+  payPublicPaymentLink: (
+    slug: string,
+    body: {
+      paymentMethod: SupportedPaymentMethod;
+      customerEmail: string;
+      customerCountry: string;
+      amountMinor?: number;
+      idempotencyKey?: string;
+    }
+  ) =>
+    request<{ result: PaymentInitiationResult & { fraudScore?: number; fraudDecision?: string }; fromCache: boolean }>(
+      `/api/public/pay/${encodeURIComponent(slug)}/pay`,
+      { method: "POST", body: JSON.stringify(body) }
+    ),
+  getCustomers: async () =>
+    (await request<{ customers: CustomerRecord[] }>("/api/customers")).customers,
+  createCustomer: async (body: {
+    name: string;
+    email: string;
+    phone?: string;
+    country: string;
+  }) =>
+    (await request<{ customer: CustomerRecord }>("/api/customers", {
+      method: "POST",
+      body: JSON.stringify(body),
+    })).customer,
+  getInvoices: async () =>
+    (await request<{ invoices: InvoiceRecord[] }>("/api/invoices")).invoices,
+  createInvoice: (body: {
+    customerId: string;
+    currency: SupportedCurrency;
+    dueDate: string;
+    taxRateBps: number;
+    notes?: string;
+    issueImmediately: boolean;
+    enabledMethods: SupportedPaymentMethod[];
+    items: Array<{ description: string; quantity: number; unitPriceMinor: number }>;
+  }) =>
+    request<{
+      id: string;
+      invoiceNumber: string;
+      status: string;
+      totalMinor: string;
+      checkoutSessionId: string | null;
+    }>("/api/invoices", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  issueInvoice: (id: string) =>
+    request<{ id: string; status: string; checkoutSessionId: string }>(
+      `/api/invoices/${encodeURIComponent(id)}/issue`,
+      { method: "POST", body: "{}" }
+    ),
+  voidInvoice: (id: string) =>
+    request<{ id: string; status: string }>(
+      `/api/invoices/${encodeURIComponent(id)}/void`,
+      { method: "POST", body: "{}" }
+    ),
+  getRiskRules: async () =>
+    (await request<{ rules: FraudRuleRecord[] }>("/api/risk/rules")).rules,
+  createRiskRule: async (body: {
+    name: string;
+    description: string;
+    ruleType: FraudRuleType;
+    valueText: string;
+    currency: SupportedCurrency | null;
+    weight: number;
+    actionOverride: "approve" | "review" | "decline" | null;
+  }) =>
+    (await request<{ rule: FraudRuleRecord }>("/api/risk/rules", {
+      method: "POST",
+      body: JSON.stringify(body),
+    })).rule,
+  updateRiskRule: async (
+    id: string,
+    body: Partial<{ active: boolean; weight: number; valueText: string }>
+  ) =>
+    (await request<{ rule: FraudRuleRecord }>(`/api/risk/rules/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: JSON.stringify(body),
+    })).rule,
+  deleteRiskRule: (id: string) =>
+    request<void>(`/api/risk/rules/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  simulateRisk: async (body: {
+    amountMinor: number;
+    currency: SupportedCurrency;
+    paymentMethod: SupportedPaymentMethod;
+    customerEmail?: string;
+    customerCountry?: string;
+  }) =>
+    (await request<{ simulation: FraudSimulationResult }>("/api/risk/simulate", {
+      method: "POST",
+      body: JSON.stringify(body),
+    })).simulation,
+  getRiskEvaluations: async () =>
+    (await request<{ evaluations: FraudEvaluationRecord[] }>("/api/risk/evaluations")).evaluations,
+  resolveRiskEvaluation: (id: string, body: { decision: "approve" | "decline"; notes: string }) =>
+    request<{ status: string; decision: string }>(
+      `/api/risk/evaluations/${encodeURIComponent(id)}/resolve`,
+      { method: "POST", body: JSON.stringify(body) }
+    ),
+  getTeam: () =>
+    request<{
+      members: TeamMemberRecord[];
+      invitations: TeamInvitationRecord[];
+      policies: ApprovalPolicyRecord[];
+      requests: ApprovalRequestRecord[];
+    }>("/api/team"),
+  createTeamInvitation: (body: { email: string; role: MerchantMembership["role"] }) =>
+    request<{ invitation: TeamInvitationRecord }>("/api/team/invitations", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  revokeTeamInvitation: (id: string) =>
+    request<void>(`/api/team/invitations/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  updateTeamMemberRole: (id: string, role: MerchantMembership["role"]) =>
+    request<{ member: TeamMemberRecord }>(`/api/team/members/${encodeURIComponent(id)}/role`, {
+      method: "PATCH",
+      body: JSON.stringify({ role }),
+    }),
+  upsertApprovalPolicy: (body: {
+    actionType: "refund" | "transfer";
+    currency: SupportedCurrency;
+    thresholdMinor: number;
+    requiredApprovers: number;
+    active: boolean;
+  }) =>
+    request<{ policy: ApprovalPolicyRecord }>("/api/team/policies", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  resolveApproval: (id: string, body: { decision: "approve" | "reject"; comment: string }) =>
+    request<{ status: string; executionResult?: unknown }>(
+      `/api/approvals/${encodeURIComponent(id)}/resolve`,
+      { method: "POST", body: JSON.stringify(body) }
+    ),
+  /* Payment Rails & Multi-Currency Wallet System */
+  getRails: async () =>
+    (await request<{ rails: PaymentRailDefinition[] }>("/api/rails")).rails,
+  getWallets: async () =>
+    (await request<{ wallets: WalletRecord[] }>("/api/wallets")).wallets,
+  createWallet: async (body: {
+    ownerType: "merchant" | "customer";
+    customerId?: string | null;
+    currency: SupportedCurrency;
+    label?: string;
+  }) =>
+    (await request<{ wallet: WalletRecord }>("/api/wallets", {
+      method: "POST",
+      body: JSON.stringify(body),
+    })).wallet,
+  updateWalletStatus: async (id: string, status: "active" | "frozen") =>
+    (await request<{ wallet: WalletRecord }>(`/api/wallets/${encodeURIComponent(id)}/status`, {
+      method: "PATCH",
+      body: JSON.stringify({ status }),
+    })).wallet,
+  getWalletLedger: async (walletId?: string) =>
+    (await request<{ entries: WalletLedgerEntry[] }>(
+      walletId
+        ? `/api/wallets/ledger?walletId=${encodeURIComponent(walletId)}`
+        : "/api/wallets/ledger"
+    )).entries,
+  getWalletHolds: async () =>
+    (await request<{ holds: WalletHoldRecord[] }>("/api/wallets/holds")).holds,
+  createWalletHold: (id: string, body: { amountMinor: number; reason: string }) =>
+    request<{ hold: WalletHoldRecord; wallet: WalletRecord }>(
+      `/api/wallets/${encodeURIComponent(id)}/holds`,
+      { method: "POST", body: JSON.stringify(body) }
+    ),
+  getWalletRecharges: async () =>
+    (await request<{ recharges: WalletRechargeRecord[] }>("/api/wallets/recharges")).recharges,
+  rechargeWallet: (
+    id: string,
+    body: {
+      amountMinor: number;
+      paymentMethod: SupportedPaymentMethod;
+      subProvider: string;
+      accountHint?: string;
+    },
+    idempotencyKey: string
+  ) =>
+    request<{ recharge: WalletRechargeRecord; wallet: WalletRecord }>(
+      `/api/wallets/${encodeURIComponent(id)}/recharge`,
+      {
+        method: "POST",
+        headers: { "Idempotency-Key": idempotencyKey },
+        body: JSON.stringify(body),
+      }
+    ),
+  getWalletTransfers: async () =>
+    (await request<{ transfers: WalletTransferRecord[] }>("/api/wallets/transfers")).transfers,
+  transferWalletInternal: (
+    body: {
+      sourceWalletId: string;
+      destinationWallet: string;
+      amountMinor: number;
+      memo?: string;
+    },
+    idempotencyKey: string
+  ) =>
+    request<{
+      transfer: WalletTransferRecord;
+      sourceWallet: WalletRecord;
+      destinationWallet: WalletRecord;
+    }>("/api/wallets/transfers/internal", {
+      method: "POST",
+      headers: { "Idempotency-Key": idempotencyKey },
+      body: JSON.stringify(body),
+    }),
+  payoutFromWallet: (
+    body: {
+      sourceWalletId: string;
+      destinationRail: "bank_transfer" | "mobile_money";
+      subProvider: string;
+      destinationLabel: string;
+      accountNumber: string;
+      beneficiaryId?: string | null;
+      amountMinor: number;
+      scheduleKind: "instant" | "scheduled" | "recurring";
+      scheduledFor?: string | null;
+      recurrenceRule?: "daily" | "weekly" | "biweekly" | "monthly" | null;
+      memo?: string;
+    },
+    idempotencyKey: string
+  ) =>
+    request<{
+      transfer: WalletTransferRecord;
+      wallet?: WalletRecord;
+      approvalRequestId?: string;
+    }>("/api/wallets/transfers/payout", {
+      method: "POST",
+      headers: { "Idempotency-Key": idempotencyKey },
+      body: JSON.stringify(body),
+    }),
+  bulkTransferFromWallet: (body: {
+    sourceWalletId: string;
+    items: Array<{
+      recipient: string;
+      accountNumber: string;
+      destinationRail: "smartpay_wallet" | "bank_transfer" | "mobile_money";
+      subProvider: string;
+      amountMinor: number;
+      memo?: string;
+    }>;
+  }) =>
+    request<{
+      bulkBatchId: string;
+      results: Array<{ recipient: string; status: string; transferId?: string; error?: string }>;
+    }>("/api/wallets/transfers/bulk", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  quoteWalletFx: async (body: {
+    sourceCurrency: SupportedCurrency;
+    targetCurrency: SupportedCurrency;
+    sourceAmountMinor: number;
+  }) =>
+    (await request<{ quote: WalletFxQuote }>("/api/wallets/fx/quote", {
+      method: "POST",
+      body: JSON.stringify(body),
+    })).quote,
+  convertWalletFx: (
+    body: {
+      sourceWalletId: string;
+      targetWalletId: string;
+      sourceAmountMinor: number;
+    },
+    idempotencyKey: string
+  ) =>
+    request<{
+      conversion: WalletFxConversionRecord;
+      sourceWallet: WalletRecord;
+      targetWallet: WalletRecord;
+    }>("/api/wallets/fx/convert", {
+      method: "POST",
+      headers: { "Idempotency-Key": idempotencyKey },
+      body: JSON.stringify(body),
+    }),
+  getWalletFxHistory: async () =>
+    (await request<{ conversions: WalletFxConversionRecord[] }>("/api/wallets/fx/history")).conversions,
+  getWalletBeneficiaries: async () =>
+    (await request<{ beneficiaries: WalletBeneficiaryRecord[] }>("/api/wallets/beneficiaries")).beneficiaries,
+  createWalletBeneficiary: async (body: {
+    label: string;
+    beneficiaryType: "smartpay_wallet" | "bank_account" | "mobile_money";
+    currency: SupportedCurrency;
+    provider: string;
+    accountNumber: string;
+    routingCode?: string;
+    country: string;
+  }) =>
+    (await request<{ beneficiary: WalletBeneficiaryRecord }>("/api/wallets/beneficiaries", {
+      method: "POST",
+      body: JSON.stringify(body),
+    })).beneficiary,
+  deleteWalletBeneficiary: (id: string) =>
+    request<void>(`/api/wallets/beneficiaries/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  getWalletRequests: async () =>
+    (await request<{ requests: WalletPaymentRequestRecord[] }>("/api/wallets/requests")).requests,
+  createWalletRequest: async (body: {
+    recipientWalletId: string;
+    title: string;
+    description?: string;
+    amountMinor: number;
+  }) =>
+    (await request<{ request: WalletPaymentRequestRecord }>("/api/wallets/requests", {
+      method: "POST",
+      body: JSON.stringify(body),
+    })).request,
+  payWalletRequest: (id: string, payerWalletId: string) =>
+    request<{ transfer: WalletTransferRecord }>(`/api/wallets/requests/${encodeURIComponent(id)}/pay`, {
+      method: "POST",
+      body: JSON.stringify({ payerWalletId }),
+    }),
 };
