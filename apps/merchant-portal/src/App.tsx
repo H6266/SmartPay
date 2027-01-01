@@ -1,17 +1,17 @@
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Activity,
+  ArrowLeftRight,
   ArrowUpRight,
-  BarChart3,
   BookOpenText,
+  Building2,
   CreditCard,
-  FileSpreadsheet,
-  Globe2,
-  Headphones,
+  Eye,
+  EyeOff,
   KeyRound,
-  PlugZap,
-  Repeat,
-  Route as RouteIcon,
+  PlusCircle,
+  ReceiptText,
+  Send,
   ShieldAlert,
   ShieldCheck,
   Users,
@@ -23,28 +23,33 @@ import { ApiError, portalApi, setActiveMerchantId, type ApiScope } from "./api";
 import { SessionContext, usePortalSession } from "./session-context";
 import { formatMinorUnits } from "./format";
 import AppLayout from "./components/layout/AppLayout";
-import LoginPage from "./features/auth/LoginPage";
-import SignupPage from "./features/auth/SignupPage";
-import OtpVerifyPage from "./features/auth/OtpVerifyPage";
-import EmailVerifyPage from "./features/auth/EmailVerifyPage";
-import ForgotPasswordPage from "./features/auth/ForgotPasswordPage";
-import ResetPasswordPage from "./features/auth/ResetPasswordPage";
-import OnboardingPage from "./features/auth/OnboardingPage";
-import MfaChallengePage from "./features/auth/MfaChallengePage";
 import "./features/auth/auth.css";
-import DemoPortal from "./DemoPortal";
-import AdminDemoPortal from "./AdminDemoPortal";
-import PlatformAdminConsole from "./PlatformAdminConsole";
-import DeveloperPortal from "./DeveloperPortal";
-import CheckoutExperience from "./CheckoutExperience";
-import BusinessCapabilityPage from "./features/capabilities/BusinessCapabilityPage";
-import AccountsPage from "./features/accounts/AccountsPage";
 import { Card, CardHeader } from "./components/ui/Card";
 import { PageHeader } from "./components/ui/PageHeader";
 import { StatusBadge } from "./components/ui/StatusBadge";
 import { SmartPayLogo } from "./components/ui/SmartPayLogo";
-import { WalletBalanceProvider } from "./components/wallet/WalletBalanceContext";
-import FrontPage from "./features/marketing/FrontPage";
+import { maskAmount } from "./components/wallet/HeaderBalanceWidget";
+import { useWalletBalance, WalletBalanceProvider } from "./components/wallet/WalletBalanceContext";
+import { consumePendingRedirectSignIn } from "./lib/firebase";
+
+const LoginPage = lazy(() => import("./features/auth/LoginPage"));
+const SignupPage = lazy(() => import("./features/auth/SignupPage"));
+const OtpVerifyPage = lazy(() => import("./features/auth/OtpVerifyPage"));
+const EmailVerifyPage = lazy(() => import("./features/auth/EmailVerifyPage"));
+const ForgotPasswordPage = lazy(() => import("./features/auth/ForgotPasswordPage"));
+const ResetPasswordPage = lazy(() => import("./features/auth/ResetPasswordPage"));
+const OnboardingPage = lazy(() => import("./features/auth/OnboardingPage"));
+const MfaChallengePage = lazy(() => import("./features/auth/MfaChallengePage"));
+const DemoPortal = lazy(() => import("./DemoPortal"));
+const AdminDemoPortal = lazy(() => import("./AdminDemoPortal"));
+const PlatformAdminConsole = lazy(() => import("./PlatformAdminConsole"));
+const DeveloperPortal = lazy(() => import("./DeveloperPortal"));
+const CheckoutExperience = lazy(() => import("./CheckoutExperience"));
+const AccountsPage = lazy(() => import("./features/accounts/AccountsPage"));
+const SubscriptionsPage = lazy(() => import("./features/billing/SubscriptionsPage"));
+const IntegrationsPage = lazy(() => import("./features/settings/IntegrationsPage"));
+const SupportPage = lazy(() => import("./features/settings/SupportPage"));
+const FrontPage = lazy(() => import("./features/marketing/FrontPage"));
 
 const ApiKeysPage = lazy(() => import("./features/api-keys/ApiKeysPage"));
 const RefundsPage = lazy(() => import("./features/refunds/RefundsPage"));
@@ -69,6 +74,11 @@ const BeneficiariesPage = lazy(() => import("./features/wallets/BeneficiariesPag
 const IdentityVerificationPage = lazy(() => import("./features/identity/IdentityVerificationPage"));
 const SecurityCenterPage = lazy(() => import("./features/security/SecurityCenterPage"));
 const TraceabilityExplorerPage = lazy(() => import("./features/traceability/TraceabilityExplorerPage"));
+const OperationsCenterPage = lazy(() => import("./features/operations/OperationsCenterPage"));
+const InternationalFxPage = lazy(() => import("./features/international/InternationalFxPage"));
+const StatementsAndTaxPage = lazy(() => import("./features/billing/StatementsAndTaxPage"));
+const FinancialIntelligencePage = lazy(() => import("./features/insights/FinancialIntelligencePage"));
+const PaymentRoutingPage = lazy(() => import("./features/payments/PaymentRoutingPage"));
 
 function FeatureLoading() {
   return (
@@ -106,11 +116,67 @@ function App() {
   }, [sessionQuery.data?.selectedMerchantId]);
 
   const navigate = useNavigate();
+  const queryClient = useQueryClient();
 
-  if (isCheckoutPath) return <CheckoutExperience />;
-  if (isAdminPath) return <PlatformAdminConsole />;
-  if (isAdminDemoPath) return <AdminDemoPortal />;
-  if (isDemoPath) return <DemoPortal />;
+  useEffect(() => {
+    let active = true;
+    let hasPendingMarker = false;
+    try {
+      hasPendingMarker = Boolean(sessionStorage.getItem("smartpay_pending_oauth_provider"));
+    } catch {
+      hasPendingMarker = false;
+    }
+    if (!hasPendingMarker) return;
+
+    void consumePendingRedirectSignIn().then(async (result) => {
+      if (!active) return;
+      if (result.status === "signed_in") {
+        await queryClient.invalidateQueries({ queryKey: ["portal-session"] });
+        await queryClient.refetchQueries({ queryKey: ["portal-session"] });
+        navigate("/", { replace: true });
+      } else if (result.status === "error") {
+        try {
+          sessionStorage.setItem("smartpay_redirect_auth_error", JSON.stringify(result.detail));
+        } catch {
+          // Ignore storage restrictions.
+        }
+        navigate("/login", { replace: true });
+      }
+    });
+
+    return () => {
+      active = false;
+    };
+  }, [navigate, queryClient]);
+
+  if (isCheckoutPath) {
+    return (
+      <Suspense fallback={<FeatureLoading />}>
+        <CheckoutExperience />
+      </Suspense>
+    );
+  }
+  if (isAdminPath) {
+    return (
+      <Suspense fallback={<FeatureLoading />}>
+        <PlatformAdminConsole />
+      </Suspense>
+    );
+  }
+  if (isAdminDemoPath) {
+    return (
+      <Suspense fallback={<FeatureLoading />}>
+        <AdminDemoPortal />
+      </Suspense>
+    );
+  }
+  if (isDemoPath) {
+    return (
+      <Suspense fallback={<FeatureLoading />}>
+        <DemoPortal />
+      </Suspense>
+    );
+  }
 
   if (sessionQuery.isPending) {
     return (
@@ -124,10 +190,12 @@ function App() {
   if (sessionQuery.data?.onboardingRequired) {
     return (
       <SessionContext.Provider value={sessionQuery.data}>
-        <Routes>
-          <Route path="/onboarding" element={<OnboardingPage />} />
-          <Route path="*" element={<Navigate to="/onboarding" replace />} />
-        </Routes>
+        <Suspense fallback={<FeatureLoading />}>
+          <Routes>
+            <Route path="/onboarding" element={<OnboardingPage />} />
+            <Route path="*" element={<Navigate to="/onboarding" replace />} />
+          </Routes>
+        </Suspense>
       </SessionContext.Provider>
     );
   }
@@ -177,18 +245,20 @@ function App() {
   if (sessionQuery.isError) {
     if (sessionQuery.error instanceof ApiError && sessionQuery.error.status === 401) {
       return (
-        <Routes>
-          <Route index element={<FrontPage />} />
-          <Route path="/onboarding" element={<Navigate to="/" replace />} />
-          <Route path="/login" element={<LoginPage onSignup={() => navigate("/signup")} />} />
-          <Route path="/signup" element={<SignupPage onLogin={() => navigate("/login")} />} />
-          <Route path="/verify-otp" element={<OtpVerifyPage />} />
-          <Route path="/mfa-challenge" element={<MfaChallengePage />} />
-          <Route path="/verify-email" element={<EmailVerifyPage />} />
-          <Route path="/forgot-password" element={<ForgotPasswordPage />} />
-          <Route path="/reset-password" element={<ResetPasswordPage />} />
-          <Route path="*" element={<FrontPage />} />
-        </Routes>
+        <Suspense fallback={<FeatureLoading />}>
+          <Routes>
+            <Route index element={<FrontPage />} />
+            <Route path="/onboarding" element={<Navigate to="/" replace />} />
+            <Route path="/login" element={<LoginPage onSignup={() => navigate("/signup")} />} />
+            <Route path="/signup" element={<SignupPage onLogin={() => navigate("/login")} />} />
+            <Route path="/verify-otp" element={<OtpVerifyPage />} />
+            <Route path="/mfa-challenge" element={<MfaChallengePage />} />
+            <Route path="/verify-email" element={<EmailVerifyPage />} />
+            <Route path="/forgot-password" element={<ForgotPasswordPage />} />
+            <Route path="/reset-password" element={<ResetPasswordPage />} />
+            <Route path="*" element={<FrontPage />} />
+          </Routes>
+        </Suspense>
       );
     }
     return <ErrorScreen message={sessionQuery.error.message} />;
@@ -197,7 +267,9 @@ function App() {
   if (isDeveloperPath) {
     return (
       <SessionContext.Provider value={sessionQuery.data}>
-        <DeveloperPortal />
+        <Suspense fallback={<FeatureLoading />}>
+          <DeveloperPortal />
+        </Suspense>
       </SessionContext.Provider>
     );
   }
@@ -225,52 +297,25 @@ function App() {
             <Route
               path="/routing"
               element={
-                <BusinessCapabilityPage
-                  eyebrow="Payments"
-                  title="Payment methods & routing"
-                  description="Manage enabled collection rails and deterministic failover order across Cards, Mobile Money, Bank Transfer, USSD, and QR."
-                  icon={RouteIcon}
-                  items={[
-                    { title: "Primary rail selection", description: "Assign default processors by currency, corridor, and ticket size." },
-                    { title: "Failover rules", description: "Route soft declines automatically to backup acquiring rails when configured." },
-                    { title: "Method availability", description: "Toggle Visa/Mastercard, Mobile Money, Bank Transfer, USSD, QR, and Tap rails." },
-                  ]}
-                  related={[{ label: "Accept Payments", to: "/accept-payments" }, { label: "Transactions", to: "/transactions" }]}
-                />
+                <ScopeRequired scope="payments:read">
+                  <PaymentRoutingPage />
+                </ScopeRequired>
               }
             />
             <Route
               path="/subscriptions"
               element={
-                <BusinessCapabilityPage
-                  eyebrow="Billing & Customers"
-                  title="Subscriptions & recurring"
-                  description="Define recurring plans, billing cycles, and automated retry schedules linked to your customer directory."
-                  icon={Repeat}
-                  items={[
-                    { title: "Plan catalog", description: "Standardize monthly, quarterly, and annual billing intervals across currencies." },
-                    { title: "Dunning & retries", description: "Notify customers and retry failed renewals with bounded backoff limits." },
-                    { title: "Invoice linkage", description: "Generate immutable ledger-backed invoices for each billing cycle." },
-                  ]}
-                  related={[{ label: "Invoices", to: "/invoices" }, { label: "Customers", to: "/customers" }]}
-                />
+                <ScopeRequired scope="payments:read">
+                  <SubscriptionsPage />
+                </ScopeRequired>
               }
             />
             <Route
               path="/tax-receipts"
               element={
-                <BusinessCapabilityPage
-                  eyebrow="Billing & Customers"
-                  title="Tax & receipts"
-                  description="Configure tax presets, receipt letterhead branding, and exportable transaction statements."
-                  icon={FileSpreadsheet}
-                  items={[
-                    { title: "Tax rate presets", description: "Attach VAT, GST, or sales tax rates cleanly to invoices and payment links." },
-                    { title: "Branded receipts", description: "Display your legal entity name and SmartPay verification stamp on receipts." },
-                    { title: "Monthly statements", description: "Export ledger-balanced PDF/CSV statements for accounting close." },
-                  ]}
-                  related={[{ label: "Invoices", to: "/invoices" }, { label: "Accounts & Balances", to: "/accounts" }]}
-                />
+                <ScopeRequired scope="payments:read">
+                  <StatementsAndTaxPage />
+                </ScopeRequired>
               }
             />
             <Route
@@ -296,70 +341,50 @@ function App() {
             <Route
               path="/international"
               element={
-                <BusinessCapabilityPage
-                  eyebrow="Global Commerce"
-                  title="International payments"
-                  description="Multi-currency and cross-border capabilities with provider-authorized configuration only."
-                  icon={Globe2}
-                  items={[
-                    { title: "International beneficiaries", description: "Store cross-border payout destinations after jurisdictional validation exists." },
-                    { title: "Exchange quotations", description: "Display executable FX only through an authorized provider and quote endpoint." },
-                    { title: "Country requirements", description: "Show verification and compliance requirements for the selected country." },
-                  ]}
-                  related={[{ label: "Transfers", to: "/transfers" }, { label: "Settlements", to: "/settlements" }]}
-                />
+                <ScopeRequired scope="payments:read">
+                  <InternationalFxPage initialTab="fx" />
+                </ScopeRequired>
+              }
+            />
+            <Route
+              path="/global-accounts"
+              element={
+                <ScopeRequired scope="payments:read">
+                  <InternationalFxPage initialTab="accounts" />
+                </ScopeRequired>
+              }
+            />
+            <Route
+              path="/virtual-cards"
+              element={
+                <ScopeRequired scope="payments:read">
+                  <InternationalFxPage initialTab="cards" />
+                </ScopeRequired>
               }
             />
             <Route
               path="/financial-intelligence"
               element={
-                <BusinessCapabilityPage
-                  eyebrow="Insights"
-                  title="Financial intelligence"
-                  description="Authorized reporting for revenue, cash flow, fees, and customer behavior."
-                  icon={BarChart3}
-                  items={[
-                    { title: "Revenue reporting", description: "Build reports from verified ledger and settlement records." },
-                    { title: "Cash-flow forecasts", description: "Forecast only with versioned, auditable financial data sources." },
-                    { title: "Fee analysis", description: "Show fees only when provider and settlement fee breakdowns exist." },
-                  ]}
-                  related={[{ label: "Accounts", to: "/accounts" }, { label: "Transactions", to: "/transactions" }]}
-                />
+                <ScopeRequired scope="payments:read">
+                  <FinancialIntelligencePage />
+                </ScopeRequired>
               }
             />
             <Route path="/team" element={<ScopeRequired scope="team:read"><TeamAndApprovalsPage initialTab="team" /></ScopeRequired>} />
             <Route
               path="/integrations"
               element={
-                <BusinessCapabilityPage
-                  eyebrow="Integrations"
-                  title="Integrations"
-                  description="Connect accounting, commerce, and banking providers through authorized configuration."
-                  icon={PlugZap}
-                  items={[
-                    { title: "Accounting software", description: "Export or synchronize verified records after connector authorization exists." },
-                    { title: "Commerce platforms", description: "Use signed integrations to manage checkout and events." },
-                    { title: "Third-party applications", description: "List providers only when their status and permissions are server-side configured." },
-                  ]}
-                  related={[{ label: "Developer tools", to: "/developer" }, { label: "Webhooks", to: "/webhooks" }]}
-                />
+                <ScopeRequired scope="payments:read">
+                  <IntegrationsPage />
+                </ScopeRequired>
               }
             />
             <Route
               path="/support"
               element={
-                <BusinessCapabilityPage
-                  eyebrow="Support"
-                  title="Help and support"
-                  description="Track transaction complaints and support conversations."
-                  icon={Headphones}
-                  items={[
-                    { title: "Support requests", description: "Create and track merchant support tickets after ticket storage exists." },
-                    { title: "Transaction complaints", description: "Link complaints to authorized payment records and audit events." },
-                    { title: "Dispute management", description: "Use the connected chargeback workflow for supported dispute operations." },
-                  ]}
-                  related={[{ label: "Disputes", to: "/disputes" }, { label: "Transactions", to: "/transactions" }]}
-                />
+                <ScopeRequired scope="payments:read">
+                  <SupportPage />
+                </ScopeRequired>
               }
             />
             <Route path="/transactions" element={<ScopeRequired scope="payments:read"><TransactionsPage /></ScopeRequired>} />
@@ -380,6 +405,14 @@ function App() {
               element={
                 <ScopeRequired scope="trace:read">
                   <TraceabilityExplorerPage />
+                </ScopeRequired>
+              }
+            />
+            <Route
+              path="/operations"
+              element={
+                <ScopeRequired scope="reconciliation:read">
+                  <OperationsCenterPage />
                 </ScopeRequired>
               }
             />
@@ -426,6 +459,7 @@ function ScopeRequired({
 
 function OverviewPage() {
   const session = usePortalSession();
+  const { merchantWallets, balancesHidden, toggleBalancesHidden } = useWalletBalance();
   const merchant = session.memberships.find((item) => item.merchantId === session.selectedMerchantId);
   const summaryQuery = useQuery({
     queryKey: ["merchant-summary"],
@@ -490,6 +524,92 @@ function OverviewPage() {
           </div>
         }
       />
+
+      {/* Grey-style Multi-Currency Wallet Strip & Quick Actions */}
+      <section className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900" aria-label="Global balances and quick actions">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="font-['Plus_Jakarta_Sans',sans-serif] text-sm font-bold text-slate-900 dark:text-slate-50">
+              Global currency accounts
+            </h2>
+            <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+              Live wallet balances backed by your atomic ledger.
+            </p>
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={toggleBalancesHidden}
+              className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 text-xs font-medium text-slate-700 transition hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200"
+            >
+              {balancesHidden ? <Eye size={13} /> : <EyeOff size={13} />}
+              {balancesHidden ? "Show" : "Hide"}
+            </button>
+            <Link
+              to="/wallets"
+              className="text-xs font-semibold text-emerald-700 hover:underline dark:text-emerald-400"
+            >
+              Manage wallets →
+            </Link>
+          </div>
+        </div>
+
+        <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+          {merchantWallets.slice(0, 4).map((w) => (
+            <Link
+              key={w.id}
+              to={`/international?tab=fx&from=${encodeURIComponent(w.currency)}`}
+              className="rounded-lg border border-slate-200 bg-slate-50/60 p-3.5 transition hover:border-emerald-500/60 dark:border-slate-800 dark:bg-slate-950/60 dark:hover:border-emerald-500/50"
+            >
+              <div className="flex items-center justify-between text-xs">
+                <span className="font-mono font-bold text-slate-900 dark:text-slate-100">
+                  {w.currency}
+                </span>
+                <span className="text-[11px] text-slate-500 dark:text-slate-400 truncate max-w-[120px]">
+                  {w.label}
+                </span>
+              </div>
+              <p className="mt-2 font-mono text-lg font-bold tracking-tight tabular-nums text-slate-900 dark:text-slate-50">
+                {maskAmount(formatMinorUnits(w.availableMinor), balancesHidden)}{" "}
+                <span className="text-xs font-normal text-slate-400">{w.currency}</span>
+              </p>
+            </Link>
+          ))}
+          {merchantWallets.length === 0 && (
+            <Link
+              to="/wallets"
+              className="sm:col-span-2 lg:col-span-4 rounded-lg border border-dashed border-slate-300 px-4 py-5 text-center text-xs text-slate-500 transition hover:border-emerald-500 hover:text-slate-800 dark:border-slate-700 dark:text-slate-400"
+            >
+              Open your USD, GBP, EUR, or local currency wallets to start holding and swapping globally.
+            </Link>
+          )}
+        </div>
+
+        <div className="mt-4 flex flex-wrap items-center gap-2 border-t border-slate-100 pt-4 dark:border-slate-800">
+          {[
+            { label: "Send money", to: "/wallets/transfers", icon: Send },
+            { label: "Convert FX", to: "/international", icon: ArrowLeftRight },
+            { label: "Global accounts", to: "/global-accounts", icon: Building2 },
+            { label: "Fund wallet", to: "/wallets/recharge", icon: PlusCircle },
+            { label: "Virtual cards", to: "/virtual-cards", icon: CreditCard },
+            { label: "Create invoice", to: "/invoices", icon: ReceiptText },
+            { label: "Statements", to: "/tax-receipts", icon: BookOpenText },
+            { label: "Verify identity", to: "/identity", icon: ShieldCheck },
+          ].map((action) => {
+            const Icon = action.icon;
+            return (
+              <Link
+                key={action.to}
+                to={action.to}
+                className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 text-xs font-medium text-slate-700 transition hover:border-emerald-500/60 hover:text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200 dark:hover:text-white"
+              >
+                <Icon size={13} className="text-emerald-600 dark:text-emerald-400" />
+                {action.label}
+              </Link>
+            );
+          })}
+        </div>
+      </section>
 
       {/* Calm 4-column KPI strip backed strictly by live API data */}
       <section className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4" aria-label="Workspace metrics">

@@ -4,7 +4,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { defineConfig } from "vitest/config";
 import { loadEnv, type Plugin, type ProxyOptions } from "vite";
 
-const API_ONLY_PREFIXES = ["/v1", "/auth", "/admin/auth", "/admin/api"];
+const API_ONLY_PREFIXES = ["/api", "/v1", "/auth", "/admin/auth", "/admin/api"];
 const SPA_OR_API_PREFIXES = [
   "/merchant",
   "/payments",
@@ -142,6 +142,20 @@ export default defineConfig(({ mode }) => {
       port: 3000,
       allowedHosts: true,
       proxy
+    },
+    build: {
+      rolldownOptions: {
+        output: {
+          codeSplitting: {
+            groups: [
+              { name: "vendor-react", test: /node_modules[\\/](react|react-dom|react-router|react-router-dom)[\\/]/ },
+              { name: "vendor-firebase", test: /node_modules[\\/](firebase|@firebase)[\\/]/ },
+              { name: "vendor-query", test: /node_modules[\\/]@tanstack[\\/]/ },
+              { name: "vendor-icons", test: /node_modules[\\/]lucide-react[\\/]/ }
+            ]
+          }
+        }
+      }
     },
     test: {
       environment: "jsdom",

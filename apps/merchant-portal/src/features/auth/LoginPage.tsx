@@ -1,29 +1,34 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { ArrowRight, Fingerprint, Lock, Mail, ShieldCheck } from "lucide-react";
 import { Link, useNavigate } from "react-router-dom";
 import { useQueryClient } from "@tanstack/react-query";
 import { startAuthentication } from "@simplewebauthn/browser";
 import { portalApi } from "../../api";
 import {
-  formatFirebaseAuthError,
+  clearPendingLink,
+  getPendingLinkState,
   signInWithEmailPassword,
-  signInWithGoogle,
-  signInWithOAuthProvider,
-  type SmartPayOAuthProvider,
+  signInWithSocialProvider,
+  SmartPayAuthError,
+  SOCIAL_PROVIDER_LABELS,
+  type ClassifiedAuthError,
+  type PendingAccountLink,
+  type SmartPaySocialProviderId,
 } from "../../lib/firebase";
 import { AuthSplitShell } from "../../components/auth/AuthSplitShell";
+import { SocialAuthSection } from "../../components/auth/SocialAuthSection";
 import {
-  AppleIcon,
-  GitHubIcon,
-  GoogleIcon,
-  MicrosoftIcon,
-} from "../../components/ui/AuthProviderIcons";
+  useAuthProviders,
+  type ResolvedSocialProvider,
+} from "../../components/auth/useAuthProviders";
 import { getPublicAuthLinks } from "./auth-links";
 import "./auth.css";
 
 interface LoginPageProps {
   onSignup: () => void;
 }
+
+const REDIRECT_ERROR_STORAGE_KEY = "smartpay_redirect_auth_error";
 
 const SIGN_IN_MESSAGES: Record<string, string> = {
   sign_in_failed: "Sign-in could not be completed. Please try again.",
@@ -44,6 +49,11 @@ const SIGN_IN_MESSAGES: Record<string, string> = {
   account_suspended: "This account is not active.",
 };
 
+function formatAlternativeHint(enabledLabels: string[]): string {
+  if (enabledLabels.length === 0) return "Email & Password";
+  return `${enabledLabels.join(", ")} or Email & Password`;
+}
+
 export default function LoginPage({ onSignup }: LoginPageProps) {
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -51,15 +61,46 @@ export default function LoginPage({ onSignup }: LoginPageProps) {
   const [error, setError] = useState("");
   const [info, setInfo] = useState("");
   const [activeAction, setActiveAction] = useState<string | null>(null);
+  const [setupGuideOpen, setSetupGuideOpen] = useState(false);
+  const [pendingLink, setPendingLink] = useState<PendingAccountLink | null>(() =>
+    getPendingLinkState()
+  );
 
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const publicLinks = getPublicAuthLinks();
+  const authProviders = useAuthProviders();
   const isBusy = activeAction !== null;
 
   const params = new URLSearchParams(typeof window !== "undefined" ? window.location.search : "");
   const signInError = params.get("error");
   const signInStatus = params.get("status");
+
+  useEffect(() => {
+    try {
+      const raw = sessionStorage.getItem(REDIRECT_ERROR_STORAGE_KEY);
+      if (!raw) return;
+      sessionStorage.removeItem(REDIRECT_ERROR_STORAGE_KEY);
+      const parsed = JSON.parse(raw) as Partial<ClassifiedAuthError>;
+      if (parsed.kind === "account_conflict") {
+        setPendingLink(getPendingLinkState());
+        setInfo(parsed.message || "Sign in with your existing method to link your account.");
+        return;
+      }
+      if (parsed.kind === "operation_not_allowed" && parsed.providerId) {
+        authProviders.markUnavailable(parsed.providerId);
+        setSetupGuideOpen(true);
+      } else if (parsed.kind === "unauthorized_domain") {
+        setSetupGuideOpen(true);
+      }
+      if (parsed.message) {
+        setError(parsed.message);
+      }
+    } catch {
+      // Ignore malformed sessionStorage values.
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const completeSession = async () => {
     await queryClient.invalidateQueries({ queryKey: ["portal-session"] });
@@ -67,39 +108,71 @@ export default function LoginPage({ onSignup }: LoginPageProps) {
     navigate("/", { replace: true });
   };
 
-  const handleGoogleSignIn = async () => {
+  const handleSocialSignIn = async (providerId: SmartPaySocialProviderId) => {
     setError("");
     setInfo("");
-    setActiveAction("google");
+    setActiveAction(providerId);
     try {
-      await signInWithGoogle();
+      const outcome = await signInWithSocialProvider(providerId, {
+        enabledAlternatives: authProviders.enabledLabels,
+      });
+      if (outcome.status === "redirecting") {
+        setInfo(`Redirecting to ${SOCIAL_PROVIDER_LABELS[providerId]} sign-in…`);
+        return;
+      }
+      setPendingLink(null);
       await completeSession();
     } catch (err) {
-      setError(formatFirebaseAuthError(err, "Google"));
+      if (err instanceof SmartPayAuthError) {
+        if (err.detail.kind === "operation_not_allowed") {
+          authProviders.markUnavailable(providerId);
+          setSetupGuideOpen(true);
+          setError(err.detail.message);
+        } else if (err.detail.kind === "unauthorized_domain") {
+          setSetupGuideOpen(true);
+          setError(err.detail.message);
+        } else if (err.detail.kind === "account_conflict") {
+          setPendingLink(getPendingLinkState());
+          setInfo(err.detail.message);
+          if (err.detail.conflictEmail && !email) {
+            setEmail(err.detail.conflictEmail);
+          }
+        } else if (err.detail.kind === "popup_cancelled") {
+          setInfo(err.detail.message);
+        } else {
+          setError(err.detail.message);
+        }
+      } else {
+        setError(
+          err instanceof Error ? err.message : "Provider sign-in could not be completed."
+        );
+      }
     } finally {
       setActiveAction(null);
     }
   };
 
-  const handleOAuthSignIn = async (providerId: SmartPayOAuthProvider) => {
+  const handleMutedProvider = (provider: ResolvedSocialProvider) => {
     setError("");
-    setInfo("");
-    setActiveAction(providerId);
-    try {
-      await signInWithOAuthProvider(providerId);
-      await completeSession();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Provider sign-in could not be completed.");
-    } finally {
-      setActiveAction(null);
-    }
+    const alternatives = formatAlternativeHint(
+      authProviders.enabledLabels.filter(
+        (label) => label.toLowerCase() !== provider.label.toLowerCase()
+      )
+    );
+    setInfo(
+      `${provider.label} sign-in requires setup in Firebase Authentication first. Use ${alternatives} for now, or open the setup guide below.`
+    );
+    setSetupGuideOpen(true);
   };
 
   const handlePasskeySignIn = async () => {
     setError("");
     setInfo("");
+    const alternatives = formatAlternativeHint(authProviders.enabledLabels);
     if (typeof window === "undefined" || !("PublicKeyCredential" in window)) {
-      setInfo("Passkeys are not supported by this browser or device. Sign in with Google or Email & Password.");
+      setInfo(
+        `Passkeys are not supported by this browser or device. Sign in with ${alternatives}.`
+      );
       return;
     }
     setActiveAction("passkey");
@@ -111,7 +184,7 @@ export default function LoginPage({ onSignup }: LoginPageProps) {
       navigate(result.onboardingRequired ? "/onboarding" : "/", { replace: true });
     } catch {
       setInfo(
-        "No passkey session is active yet. Sign in with Google or Email & Password first, then register a passkey inside Security settings."
+        `No passkey session is active yet. Sign in with ${alternatives} first, then register a passkey inside Security settings.`
       );
     } finally {
       setActiveAction(null);
@@ -129,6 +202,7 @@ export default function LoginPage({ onSignup }: LoginPageProps) {
     setActiveAction("email");
     try {
       await signInWithEmailPassword(email, password);
+      setPendingLink(null);
       await completeSession();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Sign-in failed. Please try again.");
@@ -140,6 +214,13 @@ export default function LoginPage({ onSignup }: LoginPageProps) {
   return (
     <AuthSplitShell
       ariaLabel="Sign in to SmartPay"
+      kicker="Global Banking & Payments"
+      headline={
+        <>
+          Welcome back to <span>global control.</span>
+        </>
+      }
+      description="Access your multi-currency balances, live payment links, invoices, and identity verification dashboard."
       footer={
         <>
           <nav className="sp-auth-meta-links" aria-label="Workspace links">
@@ -152,13 +233,19 @@ export default function LoginPage({ onSignup }: LoginPageProps) {
           {(publicLinks.termsUrl || publicLinks.privacyUrl || publicLinks.supportUrl) && (
             <nav className="auth-utility-links" aria-label="Legal and support">
               {publicLinks.termsUrl && (
-                <a href={publicLinks.termsUrl} target="_blank" rel="noreferrer">Terms</a>
+                <a href={publicLinks.termsUrl} target="_blank" rel="noreferrer">
+                  Terms
+                </a>
               )}
               {publicLinks.privacyUrl && (
-                <a href={publicLinks.privacyUrl} target="_blank" rel="noreferrer">Privacy</a>
+                <a href={publicLinks.privacyUrl} target="_blank" rel="noreferrer">
+                  Privacy
+                </a>
               )}
               {publicLinks.supportUrl && (
-                <a href={publicLinks.supportUrl} target="_blank" rel="noreferrer">Support</a>
+                <a href={publicLinks.supportUrl} target="_blank" rel="noreferrer">
+                  Support
+                </a>
               )}
             </nav>
           )}
@@ -166,7 +253,12 @@ export default function LoginPage({ onSignup }: LoginPageProps) {
       }
     >
       <div className="sp-auth-tabs" role="tablist" aria-label="Authentication mode">
-        <button type="button" role="tab" aria-selected="true" className="sp-auth-tab sp-auth-tab-active">
+        <button
+          type="button"
+          role="tab"
+          aria-selected="true"
+          className="sp-auth-tab sp-auth-tab-active"
+        >
           Sign in
         </button>
         <button type="button" role="tab" aria-selected="false" className="sp-auth-tab" onClick={onSignup}>
@@ -174,10 +266,10 @@ export default function LoginPage({ onSignup }: LoginPageProps) {
         </button>
       </div>
 
-      <p className="sp-auth-eyebrow">Merchant Portal</p>
-      <h1>Welcome back</h1>
+      <p className="sp-auth-eyebrow">Welcome back</p>
+      <h1>Log in to your account</h1>
       <p className="sp-auth-subtitle">
-        Sign in to manage payments, checkout links, risk controls, and ledger balances.
+        Continue with your verified identity provider, passkey, or email address.
       </p>
 
       {signInError && (
@@ -196,52 +288,32 @@ export default function LoginPage({ onSignup }: LoginPageProps) {
         </div>
       )}
       {info && (
-        <div className="auth-notice auth-notice-info" role="status">
+        <div className="auth-notice auth-notice-info" role="status" aria-live="polite">
           {info}
         </div>
       )}
 
-      <div className="sp-oauth-grid" role="group" aria-label="Social and SSO sign-in options">
-        <button
-          type="button"
-          className="sp-oauth-btn sp-oauth-btn-featured"
-          disabled={isBusy}
-          onClick={() => void handleGoogleSignIn()}
-        >
-          <GoogleIcon />
-          <span>{activeAction === "google" ? "Connecting…" : "Google"}</span>
-        </button>
-
-        <button
-          type="button"
-          className="sp-oauth-btn"
-          disabled={isBusy}
-          onClick={() => void handleOAuthSignIn("apple.com")}
-        >
-          <AppleIcon />
-          <span>{activeAction === "apple.com" ? "Connecting…" : "Apple"}</span>
-        </button>
-
-        <button
-          type="button"
-          className="sp-oauth-btn"
-          disabled={isBusy}
-          onClick={() => void handleOAuthSignIn("microsoft.com")}
-        >
-          <MicrosoftIcon />
-          <span>{activeAction === "microsoft.com" ? "Connecting…" : "Microsoft"}</span>
-        </button>
-
-        <button
-          type="button"
-          className="sp-oauth-btn"
-          disabled={isBusy}
-          onClick={() => void handleOAuthSignIn("github.com")}
-        >
-          <GitHubIcon />
-          <span>{activeAction === "github.com" ? "Connecting…" : "GitHub"}</span>
-        </button>
-      </div>
+      <SocialAuthSection
+        mode="login"
+        providers={authProviders.providers}
+        activeAction={activeAction}
+        isBusy={isBusy}
+        projectId={authProviders.projectId}
+        redirectHandlerUrl={authProviders.redirectHandlerUrl}
+        recommendedDomains={authProviders.recommendedDomains}
+        hasSetupNeeded={authProviders.hasSetupNeeded}
+        isRefreshing={authProviders.isRefreshing}
+        setupGuideOpen={setupGuideOpen}
+        onToggleSetupGuide={setSetupGuideOpen}
+        onSelectEnabled={(providerId) => void handleSocialSignIn(providerId)}
+        onSelectMuted={handleMutedProvider}
+        onRecheck={() => void authProviders.recheck()}
+        pendingLink={pendingLink}
+        onDismissPendingLink={() => {
+          clearPendingLink();
+          setPendingLink(null);
+        }}
+      />
 
       <button
         type="button"
@@ -249,7 +321,7 @@ export default function LoginPage({ onSignup }: LoginPageProps) {
         disabled={isBusy}
         onClick={() => void handlePasskeySignIn()}
       >
-        <Fingerprint size={17} strokeWidth={2} className="text-cyan-600 dark:text-cyan-400" />
+        <Fingerprint size={17} strokeWidth={2} className="text-emerald-600 dark:text-emerald-400" />
         <span>{activeAction === "passkey" ? "Checking passkey…" : "Sign in with Passkey"}</span>
       </button>
 
@@ -259,7 +331,7 @@ export default function LoginPage({ onSignup }: LoginPageProps) {
 
       <form onSubmit={handleEmailSignIn} noValidate>
         <div className="auth-field has-icon">
-          <label htmlFor="login-email">Work email</label>
+          <label htmlFor="login-email">Email address</label>
           <Mail className="auth-field-icon" aria-hidden="true" />
           <input
             id="login-email"
@@ -311,15 +383,15 @@ export default function LoginPage({ onSignup }: LoginPageProps) {
             </>
           ) : (
             <>
-              Sign in to SmartPay <ArrowRight size={16} />
+              Log in <ArrowRight size={16} />
             </>
           )}
         </button>
       </form>
 
       <p className="auth-footer">
-        <ShieldCheck size={13} className="inline mr-1 text-emerald-500 -mt-0.5" aria-hidden="true" />
-        Protected by encrypted sessions and role-based access control.
+        <ShieldCheck size={13} className="inline mr-1 text-emerald-600 dark:text-emerald-400 -mt-0.5" aria-hidden="true" />
+        Protected by encrypted sessions, MFA, and role-based access control.
       </p>
     </AuthSplitShell>
   );

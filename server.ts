@@ -137,6 +137,9 @@ async function startServer() {
       "/api/wallets/transfers/bulk",
       "/api/trace/export",
       "/api/trace/verify-chain",
+      "/api/operations/reconcile/run",
+      "/api/operations/audit-anchor",
+      "/api/compliance/screen",
     ],
     sensitiveLimiter
   );
@@ -149,6 +152,7 @@ async function startServer() {
       req.headers.accept?.includes("text/html") &&
       matchesPrefix(req.path, DUAL_SPA_API_PREFIXES) &&
       req.path !== "/auth/oidc/status" &&
+      req.path !== "/auth/providers" &&
       req.path !== "/auth/session" &&
       req.path !== "/auth/identities" &&
       req.path !== "/auth/activity"

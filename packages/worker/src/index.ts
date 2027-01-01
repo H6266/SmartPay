@@ -28,10 +28,22 @@ const logger = pino({ name: "era-worker" });
 /* ------------------------------------------------------------------ */
 
 let redisUrl = process.env.REDIS_URL ?? "redis://localhost:6379";
-let redis: Redis;
+let redis: Redis | null = null;
 let kafkaProducer: Producer | null = null;
-let outboxPool: Pool;
-let webhookPool: Pool;
+let kafkaConsumer: Consumer | null = null;
+let outboxPool: Pool | null = null;
+let webhookPool: Pool | null = null;
+const scheduledIntervals: NodeJS.Timeout[] = [];
+
+function requirePool(): Pool {
+  if (!outboxPool) throw new Error("Database pool is not initialized");
+  return outboxPool;
+}
+
+function requireRedis(): Redis {
+  if (!redis) throw new Error("Redis client is not initialized");
+  return redis;
+}
 
 /* ------------------------------------------------------------------ */
 /* Helpers                                                            */
@@ -75,9 +87,9 @@ async function handlePaymentFailed(payload: any) {
 
   // Idempotent retry key — bounded exponential backoff via Redis
   const retryKey = `era:retry:${transactionId}`;
-  const attempts = await redis.incr(retryKey);
+  const attempts = await requireRedis().incr(retryKey);
   if (attempts === 1) {
-    await redis.expire(retryKey, 7 * 24 * 60 * 60); // 7-day TTL
+    await requireRedis().expire(retryKey, 7 * 24 * 60 * 60); // 7-day TTL
   }
 
   const maxAttempts = 5;
@@ -90,7 +102,7 @@ async function handlePaymentFailed(payload: any) {
   const delayMs = backoffMs(attempts);
   logger.info({ transactionId, attempt: attempts, delayMs }, "scheduling retry");
   // In production, re-enqueue after backoff via a delayed queue / scheduler
-  await redis.set(`era:retry:delay:${transactionId}`, Date.now() + delayMs, "PX", delayMs);
+  await requireRedis().set(`era:retry:delay:${transactionId}`, Date.now() + delayMs, "PX", delayMs);
 }
 
 async function handlePaymentTerminal(payload: any) {
@@ -138,7 +150,7 @@ async function handlePaymentRetry(payload: any) {
     logger.warn("payment.retry event missing transactionId");
     return;
   }
-  const result = await outboxPool.query(
+  const result = await requirePool().query(
     `SELECT id, status, amount, provider_reference FROM transactions WHERE id = $1`,
     [transactionId]
   );
@@ -163,8 +175,8 @@ async function handleReconciliationDue(payload: any) {
     logger.warn("reconciliation.due event missing transactionId");
     return;
   }
-  const result = await outboxPool.query(
-    `SELECT id, status, amount, provider_reference FROM transactions WHERE id = $1`,
+  const result = await requirePool().query(
+    `SELECT id, status, amount, currency, provider_reference FROM transactions WHERE id = $1`,
     [transactionId]
   );
   const transaction = result.rows[0];
@@ -173,7 +185,7 @@ async function handleReconciliationDue(payload: any) {
     return;
   }
 
-  await outboxPool.query(
+  await requirePool().query(
     `INSERT INTO reconciliation_records (
        id, transaction_id, expected_status, actual_status,
        expected_amount, actual_amount, expected_provider_ref,
@@ -205,7 +217,7 @@ async function handleReconciliationDue(payload: any) {
 
 async function processSettlementBatch(batchId: string): Promise<void> {
   await withRetry(async () => {
-    const client = await outboxPool.connect();
+    const client = await requirePool().connect();
     try {
       await client.query("BEGIN");
       const batchResult = await client.query(
@@ -288,7 +300,7 @@ async function processSettlementBatch(batchId: string): Promise<void> {
 
 async function publishSettlement(transactionId: string): Promise<void> {
   // Find or create settlement batch for this transaction
-  const existingItem = await outboxPool.query(
+  const existingItem = await requirePool().query(
     `SELECT batch_id FROM settlement_batch_items WHERE transaction_id = $1`,
     [transactionId]
   );
@@ -312,7 +324,7 @@ async function publishReconciliation(transactionId: string): Promise<void> {
 /* ------------------------------------------------------------------ */
 
 async function deliverWebhook(deliveryId: string): Promise<void> {
-  const result = await outboxPool.query(
+  const result = await requirePool().query(
     `SELECT wd.*, we.url as endpoint_url, we.secret as endpoint_secret
      FROM webhook_deliveries wd
      JOIN webhook_endpoints we ON wd.endpoint_id = we.id
@@ -348,7 +360,7 @@ async function deliverWebhook(deliveryId: string): Promise<void> {
     const responseBody = await response.text();
 
     if (response.ok) {
-      await outboxPool.query(
+      await requirePool().query(
         `UPDATE webhook_deliveries SET status = 'delivered', delivered_at = NOW(), response_code = $2, response_body = $3 WHERE id = $1`,
         [deliveryId, response.status, responseBody]
       );
@@ -358,7 +370,7 @@ async function deliverWebhook(deliveryId: string): Promise<void> {
     }
   } catch (err) {
     const errorMessage = err instanceof Error ? err.message : String(err);
-    await outboxPool.query(
+    await requirePool().query(
       `UPDATE webhook_deliveries SET attempts = attempts + 1, last_error = $2, response_code = $3, status = CASE WHEN attempts + 1 >= 5 THEN 'dead' ELSE 'pending' END WHERE id = $1`,
       [deliveryId, errorMessage, (err as any)?.status ?? 0]
     );
@@ -369,7 +381,7 @@ async function deliverWebhook(deliveryId: string): Promise<void> {
       // Schedule retry with exponential backoff
       const delayMs = backoffMs(delivery.attempts + 1);
       const scheduledAt = new Date(Date.now() + delayMs).toISOString();
-      await outboxPool.query(
+      await requirePool().query(
         `UPDATE webhook_deliveries SET scheduled_at = $2 WHERE id = $1`,
         [deliveryId, scheduledAt]
       );
@@ -386,7 +398,7 @@ async function deliverWebhook(deliveryId: string): Promise<void> {
 /* ------------------------------------------------------------------ */
 
 async function publishOutboxEntry(entryId: string): Promise<void> {
-  const result = await outboxPool.query(
+  const result = await requirePool().query(
     `SELECT * FROM outbox
      WHERE id = $1
        AND (
@@ -405,7 +417,7 @@ async function publishOutboxEntry(entryId: string): Promise<void> {
       topic: entry.topic,
       messages: [{ value: JSON.stringify(entry.payload) }],
     });
-    await outboxPool.query(
+    await requirePool().query(
       `UPDATE outbox SET status = 'published', published_at = NOW() WHERE id = $1`,
       [entryId]
     );
@@ -416,18 +428,18 @@ async function publishOutboxEntry(entryId: string): Promise<void> {
 
     if (newAttempts >= 5) {
       // Move to DLQ
-      await outboxPool.query(
+      await requirePool().query(
         `INSERT INTO outbox_dlq (id, original_outbox_id, topic, payload, attempts, last_error, created_at, moved_at)
          VALUES ($1,$2,$3,$4,$5,$6,$7,NOW())`,
-        [crypto.randomUUID(), entryId, entry.topic, JSON.stringify(entry.payload), newAttempts, errorMessage, entry.created_at]
+        [randomUUID(), entryId, entry.topic, JSON.stringify(entry.payload), newAttempts, errorMessage, entry.created_at]
       );
-      await outboxPool.query(
+      await requirePool().query(
         `UPDATE outbox SET status = 'failed', attempts = $2, error = $3 WHERE id = $1`,
         [entryId, newAttempts, errorMessage]
       );
       logger.error({ entryId, topic: entry.topic, error: errorMessage }, "outbox entry moved to DLQ after max retries");
     } else {
-      await outboxPool.query(
+      await requirePool().query(
         `UPDATE outbox
          SET attempts = $2, error = $3, status = 'failed',
              next_attempt_at = NOW() + (POWER(2, $2) * INTERVAL '1 second')
@@ -445,7 +457,7 @@ async function publishOutboxEntry(entryId: string): Promise<void> {
 
 async function runOutboxPublisher(): Promise<void> {
   try {
-    const client = await outboxPool.connect();
+    const client = await requirePool().connect();
     let ids: string[] = [];
     try {
       await client.query("BEGIN");
@@ -489,7 +501,7 @@ async function runOutboxPublisher(): Promise<void> {
 async function runSettlementScheduler(): Promise<void> {
   try {
     const now = new Date().toISOString();
-    const result = await outboxPool.query(
+    const result = await requirePool().query(
       `SELECT id FROM settlement_batches WHERE status = 'open' AND schedule_at <= $1 LIMIT 50`,
       [now]
     );
@@ -504,7 +516,7 @@ async function runSettlementScheduler(): Promise<void> {
 async function runWebhookDeliveryScheduler(): Promise<void> {
   try {
     const now = new Date().toISOString();
-    const result = await outboxPool.query(
+    const result = await requirePool().query(
       `SELECT id FROM webhook_deliveries WHERE status = 'pending' AND scheduled_at <= $1 LIMIT 50`,
       [now]
     );
@@ -518,16 +530,21 @@ async function runWebhookDeliveryScheduler(): Promise<void> {
 
 async function runRetryScheduler(): Promise<void> {
   try {
-    const keys = await redis.keys("era:retry:delay:*");
+    const client = requireRedis();
     const now = Date.now();
-    for (const key of keys) {
-      const scheduled = await redis.get(key);
-      if (scheduled && parseInt(scheduled) <= now) {
-        const transactionId = key.replace("era:retry:delay:", "");
-        await redis.del(key);
-        await publishToKafka("payment.retry", { transactionId });
+    let cursor = "0";
+    do {
+      const [nextCursor, keys] = await client.scan(cursor, "MATCH", "era:retry:delay:*", "COUNT", 100);
+      cursor = nextCursor;
+      for (const key of keys) {
+        const scheduled = await client.get(key);
+        if (scheduled && parseInt(scheduled, 10) <= now) {
+          const transactionId = key.replace("era:retry:delay:", "");
+          await client.del(key);
+          await publishToKafka("payment.retry", { transactionId });
+        }
       }
-    }
+    } while (cursor !== "0");
   } catch (err) {
     logger.error({ err }, "retry scheduler job failed");
   }
@@ -552,13 +569,22 @@ async function publishToKafka(topic: string, message: unknown): Promise<void> {
 async function main() {
   const brokers = (process.env.KAFKA_BROKERS ?? "localhost:9092").split(",");
 
+  const missingEnv: string[] = [];
+  if (!process.env.DATABASE_URL && !process.env.SQL_HOST) missingEnv.push("DATABASE_URL");
+  if (!process.env.REDIS_URL) missingEnv.push("REDIS_URL");
+  if (!process.env.KAFKA_BROKERS) missingEnv.push("KAFKA_BROKERS");
+  if (missingEnv.length > 0) {
+    logger.warn({ missingEnv, defaultsUsed: true }, "worker starting with fallback defaults for missing env vars");
+  }
+
   outboxPool = createDatabasePool();
   webhookPool = outboxPool;
-  redis = new Redis(redisUrl, { lazyConnect: true });
+  redis = new Redis(redisUrl, { lazyConnect: true, maxRetriesPerRequest: 3 });
   await redis.connect();
 
   const kafka = new Kafka({ brokers, logLevel: logLevel.WARN, clientId: "era-worker" });
   const consumer: Consumer = kafka.consumer({ groupId: "era-worker-group" });
+  kafkaConsumer = consumer;
   kafkaProducer = kafka.producer();
   await kafkaProducer.connect();
 
@@ -637,10 +663,12 @@ async function main() {
   });
 
   // Scheduled jobs
-  setInterval(runOutboxPublisher, 2000).unref();
-  setInterval(runSettlementScheduler, 60000).unref(); // Every minute
-  setInterval(runWebhookDeliveryScheduler, 5000).unref(); // Every 5 seconds
-  setInterval(runRetryScheduler, 10000).unref(); // Every 10 seconds
+  scheduledIntervals.push(
+    setInterval(runOutboxPublisher, 2000).unref(),
+    setInterval(runSettlementScheduler, 60000).unref(), // Every minute
+    setInterval(runWebhookDeliveryScheduler, 5000).unref(), // Every 5 seconds
+    setInterval(runRetryScheduler, 10000).unref() // Every 10 seconds
+  );
 
   logger.info("worker running with Phase 3 features: settlement, reconciliation, webhook delivery, outbox DLQ");
 }
@@ -649,15 +677,29 @@ async function main() {
 /* Entrypoint                                                         */
 /* ------------------------------------------------------------------ */
 
-main().catch((err) => {
+async function shutdown(exitCode: number) {
+  for (const timer of scheduledIntervals) {
+    clearInterval(timer);
+  }
+  scheduledIntervals.length = 0;
+  await kafkaConsumer?.disconnect().catch(() => {});
+  await kafkaProducer?.disconnect().catch(() => {});
+  await redis?.quit().catch(() => {});
+  await outboxPool?.end().catch(() => {});
+  process.exit(exitCode);
+}
+
+main().catch(async (err) => {
   logger.fatal({ err }, "worker failed to start");
-  process.exit(1);
+  await shutdown(1);
 });
 
-process.on("SIGTERM", async () => {
+process.on("SIGTERM", () => {
   logger.info("shutting down worker");
-  await kafkaProducer?.disconnect().catch(() => {});
-  await redis.quit().catch(() => {});
-  await outboxPool.end().catch(() => {});
-  process.exit(0);
+  void shutdown(0);
+});
+
+process.on("SIGINT", () => {
+  logger.info("shutting down worker");
+  void shutdown(0);
 });

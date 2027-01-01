@@ -21,6 +21,7 @@ import {
   userHasVerifiedMfa,
 } from "../lib/transfer-guard.ts";
 import {
+  FX_RATES_PER_USD,
   getRailCatalogWithStatus,
   quoteFxConversion,
   SUPPORTED_CURRENCIES,
@@ -702,7 +703,38 @@ walletApiRouter.post(
   })
 );
 
-/* FX Quote & Conversion */
+/* FX Rates, Quote & Conversion */
+walletApiRouter.get(
+  "/api/wallets/fx/rates",
+  requireFirebaseAuth,
+  requireScope("payments:read"),
+  wrap(async (_req, res) => {
+    const hasLiveFxProvider = Boolean(
+      process.env["FX_PROVIDER_API_KEY"] || process.env["OPEN_EXCHANGE_RATES_APP_ID"]
+    );
+    const hasGlobalAccountPartner = Boolean(
+      process.env["BRIDGE_API_KEY"] ||
+        process.env["CURRENCYCLOUD_API_KEY"] ||
+        process.env["CLEARBANK_API_KEY"] ||
+        process.env["STRIPE_TREASURY_ENABLED"]
+    );
+    const hasCardIssuingPartner = Boolean(
+      process.env["STRIPE_ISSUING_ENABLED"] ||
+        process.env["MARQETA_API_KEY"] ||
+        process.env["LITHIC_API_KEY"]
+    );
+    res.json({
+      baseCurrency: "USD",
+      spreadBps: 50,
+      mode: hasLiveFxProvider ? "live" : "indicative",
+      ratesPerUsd: FX_RATES_PER_USD,
+      globalAccountPartnerConfigured: hasGlobalAccountPartner,
+      cardIssuingPartnerConfigured: hasCardIssuingPartner,
+      updatedAt: new Date().toISOString(),
+    });
+  })
+);
+
 walletApiRouter.post(
   "/api/wallets/fx/quote",
   requireFirebaseAuth,

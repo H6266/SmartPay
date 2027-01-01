@@ -54,6 +54,22 @@ export interface PortalAuthStatus {
 export type PortalAuthProvider = keyof PortalAuthStatus["providers"];
 export type PortalAuthIntent = "login" | "signup";
 
+export interface FirebaseAuthProviderStatus {
+  id: "google.com" | "apple.com" | "microsoft.com" | "github.com";
+  label: string;
+  enabled: boolean;
+  source: "firebase_config" | "env_flag" | "not_configured";
+  consoleHint: string;
+}
+
+export interface FirebaseAuthProvidersResponse {
+  projectId: string;
+  authDomain: string;
+  redirectHandlerUrl: string;
+  recommendedDomains: string[];
+  providers: FirebaseAuthProviderStatus[];
+}
+
 export interface PortalAuthActivityEvent {
   provider: PortalAuthProvider | "password";
   event:
@@ -660,6 +676,16 @@ export interface WalletFxQuote {
   targetAmountMinor: string;
 }
 
+export interface WalletFxRatesResponse {
+  baseCurrency: SupportedCurrency;
+  spreadBps: number;
+  mode: "live" | "indicative";
+  ratesPerUsd: Record<SupportedCurrency, number>;
+  globalAccountPartnerConfigured: boolean;
+  cardIssuingPartnerConfigured: boolean;
+  updatedAt: string;
+}
+
 export interface WalletFxConversionRecord {
   id: string;
   sourceCurrency: SupportedCurrency;
@@ -790,6 +816,8 @@ export interface InvoiceRecord {
   customerId: string;
   customerName: string;
   customerEmail: string;
+  customerPhone?: string | null;
+  customerCountry?: string | null;
   currency: SupportedCurrency;
   dueDate: string;
   subtotalMinor: string;
@@ -797,11 +825,30 @@ export interface InvoiceRecord {
   taxMinor: string;
   totalMinor: string;
   status: "draft" | "open" | "paid" | "void";
+  isOverdue?: boolean;
   checkoutSessionId: string | null;
   notes: string | null;
   paidAt: string | null;
   createdAt: string;
+  updatedAt?: string;
   items: InvoiceItemRecord[];
+}
+
+export interface InvoiceSummary {
+  totalCount: number;
+  draftCount: number;
+  openCount: number;
+  overdueCount: number;
+  paidCount: number;
+  voidCount: number;
+  collectionRatePct: number;
+  byCurrency: Array<{
+    currency: string;
+    openMinor: string;
+    overdueMinor: string;
+    paidMinor: string;
+    draftMinor: string;
+  }>;
 }
 
 export type FraudRuleType =
@@ -811,6 +858,8 @@ export type FraudRuleType =
   | "email_blocked"
   | "velocity_1h_count"
   | "daily_volume_gt"
+  | "daily_customer_volume_gt"
+  | "new_email_high_amount"
   | "recent_failures_gt"
   | "rail_risk";
 
@@ -1110,6 +1159,7 @@ export const portalApi = {
     ),
   getAuthActivity: async () =>
     (await request<{ events: PortalAuthActivityEvent[] }>("/auth/activity")).events,
+  getAuthProviders: () => request<FirebaseAuthProvidersResponse>("/auth/providers"),
   getSession: () => request<PortalSession>("/auth/session"),
   getOnboardingBusiness: () =>
     request<PortalOnboardingBusinessResponse>("/v1/auth/onboarding/business"),
@@ -1285,7 +1335,7 @@ export const portalApi = {
   getApiKeys: async () => (await request<{ apiKeys: ApiKeyRecord[] }>("/api-keys")).apiKeys,
   getApiKeyAudit: async () => (await request<{ events: ApiKeyAuditEvent[] }>("/api-keys/audit")).events,
   createApiKey: async (
-    body: { name: string; scopes: ApiScope[] },
+    body: { name: string; scopes: ApiScope[]; expiresInDays?: number },
     csrfToken: string,
     stepUpToken?: string
   ) =>
@@ -1660,6 +1710,8 @@ export const portalApi = {
     })).customer,
   getInvoices: async () =>
     (await request<{ invoices: InvoiceRecord[] }>("/api/invoices")).invoices,
+  getInvoiceSummary: async () =>
+    (await request<{ summary: InvoiceSummary }>("/api/invoices/summary")).summary,
   createInvoice: (body: {
     customerId: string;
     currency: SupportedCurrency;
@@ -1680,16 +1732,60 @@ export const portalApi = {
       method: "POST",
       body: JSON.stringify(body),
     }),
+  updateInvoice: (
+    id: string,
+    body: {
+      customerId?: string;
+      currency?: SupportedCurrency;
+      dueDate?: string;
+      taxRateBps?: number;
+      notes?: string | null;
+      items?: Array<{ description: string; quantity: number; unitPriceMinor: number }>;
+    }
+  ) =>
+    request<{ id: string; status: string; totalMinor: string }>(
+      `/api/invoices/${encodeURIComponent(id)}`,
+      {
+        method: "PATCH",
+        body: JSON.stringify(body),
+      }
+    ),
   issueInvoice: (id: string) =>
     request<{ id: string; status: string; checkoutSessionId: string }>(
       `/api/invoices/${encodeURIComponent(id)}/issue`,
       { method: "POST", body: "{}" }
     ),
+  duplicateInvoice: (id: string) =>
+    request<{ id: string; invoiceNumber: string; status: string }>(
+      `/api/invoices/${encodeURIComponent(id)}/duplicate`,
+      { method: "POST", body: "{}" }
+    ),
+  markInvoicePaid: (id: string, body: { reference?: string; note?: string }) =>
+    request<{ id: string; status: string; paidAt: string }>(
+      `/api/invoices/${encodeURIComponent(id)}/mark-paid`,
+      { method: "POST", body: JSON.stringify(body) }
+    ),
+  remindInvoice: (id: string) =>
+    request<{
+      id: string;
+      invoiceNumber: string;
+      recipientEmail: string;
+      subject: string;
+      body: string;
+      checkoutUrl: string | null;
+    }>(`/api/invoices/${encodeURIComponent(id)}/remind`, {
+      method: "POST",
+      body: "{}",
+    }),
   voidInvoice: (id: string) =>
     request<{ id: string; status: string }>(
       `/api/invoices/${encodeURIComponent(id)}/void`,
       { method: "POST", body: "{}" }
     ),
+  deleteInvoice: (id: string) =>
+    request<void>(`/api/invoices/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }),
   getRiskRules: async () =>
     (await request<{ rules: FraudRuleRecord[] }>("/api/risk/rules")).rules,
   createRiskRule: async (body: {
@@ -1897,6 +1993,7 @@ export const portalApi = {
       headers: stepUpToken ? { "X-Step-Up-Token": stepUpToken } : undefined,
       body: JSON.stringify(body),
     }),
+  getWalletFxRates: () => request<WalletFxRatesResponse>("/api/wallets/fx/rates"),
   quoteWalletFx: async (body: {
     sourceCurrency: SupportedCurrency;
     targetCurrency: SupportedCurrency;

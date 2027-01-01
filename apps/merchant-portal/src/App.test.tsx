@@ -3,10 +3,13 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-li
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import App from "./App";
+import { ThemeProvider } from "./theme-context";
 
 afterEach(() => {
   cleanup();
   window.localStorage.removeItem("era.signup-demo.requests.v1");
+  window.localStorage.removeItem("smartpay-theme");
+  document.documentElement.classList.remove("dark");
   vi.unstubAllGlobals();
   vi.unstubAllEnvs();
   vi.restoreAllMocks();
@@ -41,11 +44,13 @@ describe("merchant portal overview", () => {
     });
 
     render(
-      <QueryClientProvider client={queryClient}>
+      <ThemeProvider>
+        <QueryClientProvider client={queryClient}>
         <MemoryRouter>
           <App />
         </MemoryRouter>
-      </QueryClientProvider>
+        </QueryClientProvider>
+      </ThemeProvider>
     );
 
     expect(await screen.findByText("Financial summary unavailable for this test.")).toBeInTheDocument();
@@ -81,11 +86,13 @@ describe("merchant portal overview", () => {
     });
 
     render(
-      <QueryClientProvider client={queryClient}>
+      <ThemeProvider>
+        <QueryClientProvider client={queryClient}>
         <MemoryRouter initialEntries={["/developers"]}>
           <App />
         </MemoryRouter>
-      </QueryClientProvider>
+        </QueryClientProvider>
+      </ThemeProvider>
     );
 
     expect(await screen.findAllByText("Live")).toHaveLength(2);
@@ -122,11 +129,13 @@ describe("merchant portal overview", () => {
     });
 
     render(
-      <QueryClientProvider client={queryClient}>
+      <ThemeProvider>
+        <QueryClientProvider client={queryClient}>
         <MemoryRouter initialEntries={["/developers"]}>
           <App />
         </MemoryRouter>
-      </QueryClientProvider>
+        </QueryClientProvider>
+      </ThemeProvider>
     );
 
     expect(await screen.findAllByText("Not configured")).toHaveLength(2);
@@ -175,11 +184,13 @@ describe("merchant portal overview", () => {
     });
 
     render(
-      <QueryClientProvider client={queryClient}>
+      <ThemeProvider>
+        <QueryClientProvider client={queryClient}>
         <MemoryRouter>
           <App />
         </MemoryRouter>
-      </QueryClientProvider>
+        </QueryClientProvider>
+      </ThemeProvider>
     );
 
     const summary = await screen.findByText("Pending / authorized");
@@ -231,11 +242,13 @@ describe("merchant portal overview", () => {
     });
 
     render(
-      <QueryClientProvider client={queryClient}>
+      <ThemeProvider>
+        <QueryClientProvider client={queryClient}>
         <MemoryRouter initialEntries={["/api-keys"]}>
           <App />
         </MemoryRouter>
-      </QueryClientProvider>
+        </QueryClientProvider>
+      </ThemeProvider>
     );
 
     fireEvent.click(await screen.findByRole("button", { name: "Create API key" }));
@@ -307,11 +320,13 @@ describe("merchant portal overview", () => {
     });
 
     render(
-      <QueryClientProvider client={queryClient}>
+      <ThemeProvider>
+        <QueryClientProvider client={queryClient}>
         <MemoryRouter initialEntries={["/webhooks"]}>
           <App />
         </MemoryRouter>
-      </QueryClientProvider>
+        </QueryClientProvider>
+      </ThemeProvider>
     );
 
     fireEvent.click(await screen.findByRole("button", { name: "Add endpoint" }));
@@ -355,11 +370,13 @@ describe("merchant portal overview", () => {
     });
 
     render(
-      <QueryClientProvider client={queryClient}>
+      <ThemeProvider>
+        <QueryClientProvider client={queryClient}>
         <MemoryRouter initialEntries={["/refunds"]}>
           <App />
         </MemoryRouter>
-      </QueryClientProvider>
+        </QueryClientProvider>
+      </ThemeProvider>
     );
 
     expect(await screen.findByText("Your merchant role does not grant this view")).toBeInTheDocument();
@@ -408,11 +425,13 @@ describe("merchant portal overview", () => {
     });
 
     render(
-      <QueryClientProvider client={queryClient}>
+      <ThemeProvider>
+        <QueryClientProvider client={queryClient}>
         <MemoryRouter initialEntries={["/settings"]}>
           <App />
         </MemoryRouter>
-      </QueryClientProvider>
+        </QueryClientProvider>
+      </ThemeProvider>
     );
 
     expect(await screen.findByText("No refund policy is configured")).toBeInTheDocument();
@@ -484,11 +503,13 @@ describe("merchant portal overview", () => {
     });
 
     render(
-      <QueryClientProvider client={queryClient}>
+      <ThemeProvider>
+        <QueryClientProvider client={queryClient}>
         <MemoryRouter initialEntries={["/settlements"]}>
           <App />
         </MemoryRouter>
-      </QueryClientProvider>
+        </QueryClientProvider>
+      </ThemeProvider>
     );
 
     fireEvent.click(await screen.findByRole("link", { name: "settlement-1" }));
@@ -549,11 +570,13 @@ describe("merchant portal overview", () => {
     });
 
     render(
-      <QueryClientProvider client={queryClient}>
+      <ThemeProvider>
+        <QueryClientProvider client={queryClient}>
         <MemoryRouter initialEntries={["/transactions/txn-refund"]}>
           <App />
         </MemoryRouter>
-      </QueryClientProvider>
+        </QueryClientProvider>
+      </ThemeProvider>
     );
 
     await screen.findByText("Refund capacity");
@@ -614,11 +637,13 @@ describe("merchant portal overview", () => {
     });
 
     render(
-      <QueryClientProvider client={queryClient}>
+      <ThemeProvider>
+        <QueryClientProvider client={queryClient}>
         <MemoryRouter initialEntries={["/reconciliation"]}>
           <App />
         </MemoryRouter>
-      </QueryClientProvider>
+        </QueryClientProvider>
+      </ThemeProvider>
     );
 
     fireEvent.change(await screen.findByLabelText("ERA transaction reference"), {
@@ -673,11 +698,13 @@ describe("merchant portal overview", () => {
     });
 
     render(
-      <QueryClientProvider client={queryClient}>
+      <ThemeProvider>
+        <QueryClientProvider client={queryClient}>
         <MemoryRouter initialEntries={["/login"]}>
           <App />
         </MemoryRouter>
-      </QueryClientProvider>
+        </QueryClientProvider>
+      </ThemeProvider>
     );
 
     const googleButton = await screen.findByRole("button", { name: /Sign in with Google/ });
@@ -738,11 +765,13 @@ describe("merchant portal overview", () => {
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
 
     render(
-      <QueryClientProvider client={queryClient}>
+      <ThemeProvider>
+        <QueryClientProvider client={queryClient}>
         <MemoryRouter initialEntries={["/signup"]}>
           <App />
         </MemoryRouter>
-      </QueryClientProvider>
+        </QueryClientProvider>
+      </ThemeProvider>
     );
 
     expect(await screen.findByRole("heading", { name: "Create an account" })).toBeInTheDocument();
@@ -775,11 +804,13 @@ describe("merchant portal overview", () => {
     });
 
     render(
-      <QueryClientProvider client={queryClient}>
+      <ThemeProvider>
+        <QueryClientProvider client={queryClient}>
         <MemoryRouter initialEntries={["/signup"]}>
           <App />
         </MemoryRouter>
-      </QueryClientProvider>
+        </QueryClientProvider>
+      </ThemeProvider>
     );
 
     expect(await screen.findByText(/test account without recording legal consent/)).toBeInTheDocument();
@@ -844,11 +875,13 @@ describe("merchant portal overview", () => {
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
 
     render(
-      <QueryClientProvider client={queryClient}>
+      <ThemeProvider>
+        <QueryClientProvider client={queryClient}>
         <MemoryRouter initialEntries={["/login"]}>
           <App />
         </MemoryRouter>
-      </QueryClientProvider>
+        </QueryClientProvider>
+      </ThemeProvider>
     );
 
     fireEvent.change(await screen.findByLabelText("Email address"), {
@@ -903,11 +936,13 @@ describe("merchant portal overview", () => {
     });
 
     render(
-      <QueryClientProvider client={queryClient}>
+      <ThemeProvider>
+        <QueryClientProvider client={queryClient}>
         <MemoryRouter initialEntries={["/login"]}>
           <App />
         </MemoryRouter>
-      </QueryClientProvider>
+        </QueryClientProvider>
+      </ThemeProvider>
     );
 
     expect(await screen.findByText("Secure sign-in is not available yet.")).toBeInTheDocument();
@@ -947,11 +982,13 @@ describe("merchant portal overview", () => {
     });
 
     render(
-      <QueryClientProvider client={queryClient}>
+      <ThemeProvider>
+        <QueryClientProvider client={queryClient}>
         <MemoryRouter initialEntries={["/login"]}>
           <App />
         </MemoryRouter>
-      </QueryClientProvider>
+        </QueryClientProvider>
+      </ThemeProvider>
     );
 
     expect(await screen.findAllByRole("button", { name: "Continue with secure sign-in" }))
@@ -1014,11 +1051,13 @@ describe("merchant portal overview", () => {
     });
 
     render(
-      <QueryClientProvider client={queryClient}>
+      <ThemeProvider>
+        <QueryClientProvider client={queryClient}>
         <MemoryRouter initialEntries={["/verify-otp?email=morgan@example.test&purpose=signup"]}>
           <App />
         </MemoryRouter>
-      </QueryClientProvider>
+        </QueryClientProvider>
+      </ThemeProvider>
     );
 
     fireEvent.change(await screen.findByLabelText("Verification code"), {
@@ -1080,13 +1119,15 @@ describe("merchant portal overview", () => {
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
 
     render(
-      <QueryClientProvider client={queryClient}>
+      <ThemeProvider>
+        <QueryClientProvider client={queryClient}>
         <MemoryRouter initialEntries={[
           "/verify-email?email=morgan%40example.test&t=single-use-token",
         ]}>
           <App />
         </MemoryRouter>
-      </QueryClientProvider>
+        </QueryClientProvider>
+      </ThemeProvider>
     );
 
     expect(await screen.findByLabelText("Email address")).toHaveValue("morgan@example.test");
@@ -1119,11 +1160,13 @@ describe("merchant portal overview", () => {
     });
 
     render(
-      <QueryClientProvider client={queryClient}>
+      <ThemeProvider>
+        <QueryClientProvider client={queryClient}>
         <MemoryRouter initialEntries={["/verify-otp?email=morgan@example.test&purpose=login"]}>
           <App />
         </MemoryRouter>
-      </QueryClientProvider>
+        </QueryClientProvider>
+      </ThemeProvider>
     );
 
     await waitFor(() => {
@@ -1163,11 +1206,13 @@ describe("merchant portal overview", () => {
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
 
     render(
-      <QueryClientProvider client={queryClient}>
+      <ThemeProvider>
+        <QueryClientProvider client={queryClient}>
         <MemoryRouter initialEntries={["/login"]}>
           <App />
         </MemoryRouter>
-      </QueryClientProvider>
+        </QueryClientProvider>
+      </ThemeProvider>
     );
 
     fireEvent.click(await screen.findByRole("link", { name: "Forgot password?" }));
@@ -1207,11 +1252,13 @@ describe("merchant portal overview", () => {
     });
 
     render(
-      <QueryClientProvider client={queryClient}>
+      <ThemeProvider>
+        <QueryClientProvider client={queryClient}>
         <MemoryRouter initialEntries={["/login"]}>
           <App />
         </MemoryRouter>
-      </QueryClientProvider>
+        </QueryClientProvider>
+      </ThemeProvider>
     );
 
     fireEvent.click(await screen.findByRole("link", { name: "Open user demo" }));
@@ -1250,11 +1297,13 @@ describe("merchant portal overview", () => {
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
 
     render(
-      <QueryClientProvider client={queryClient}>
+      <ThemeProvider>
+        <QueryClientProvider client={queryClient}>
         <MemoryRouter initialEntries={["/accounts"]}>
           <App />
         </MemoryRouter>
-      </QueryClientProvider>
+        </QueryClientProvider>
+      </ThemeProvider>
     );
 
     expect(await screen.findByRole("heading", { name: "Business accounts" })).toBeInTheDocument();
@@ -1269,11 +1318,13 @@ describe("merchant portal overview", () => {
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
 
     render(
-      <QueryClientProvider client={queryClient}>
+      <ThemeProvider>
+        <QueryClientProvider client={queryClient}>
         <MemoryRouter initialEntries={["/checkout/demo"]}>
           <App />
         </MemoryRouter>
-      </QueryClientProvider>
+        </QueryClientProvider>
+      </ThemeProvider>
     );
 
     expect(await screen.findByRole("heading", { name: "Merchant checkout preview" })).toBeInTheDocument();
@@ -1288,11 +1339,13 @@ describe("merchant portal overview", () => {
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
 
     render(
-      <QueryClientProvider client={queryClient}>
+      <ThemeProvider>
+        <QueryClientProvider client={queryClient}>
         <MemoryRouter initialEntries={["/checkout/session-missing"]}>
           <App />
         </MemoryRouter>
-      </QueryClientProvider>
+        </QueryClientProvider>
+      </ThemeProvider>
     );
 
     expect(await screen.findByRole("heading", { name: "Checkout unavailable" })).toBeInTheDocument();
@@ -1308,11 +1361,13 @@ describe("merchant portal overview", () => {
     });
 
     render(
-      <QueryClientProvider client={queryClient}>
+      <ThemeProvider>
+        <QueryClientProvider client={queryClient}>
         <MemoryRouter initialEntries={["/demo/api-keys"]}>
           <App />
         </MemoryRouter>
-      </QueryClientProvider>
+        </QueryClientProvider>
+      </ThemeProvider>
     );
 
     expect(await screen.findByRole("heading", { name: "API keys" })).toBeInTheDocument();
@@ -1328,11 +1383,13 @@ describe("merchant portal overview", () => {
     });
 
     render(
-      <QueryClientProvider client={queryClient}>
+      <ThemeProvider>
+        <QueryClientProvider client={queryClient}>
         <MemoryRouter initialEntries={["/admin-demo"]}>
           <App />
         </MemoryRouter>
-      </QueryClientProvider>
+        </QueryClientProvider>
+      </ThemeProvider>
     );
 
     expect(await screen.findByRole("heading", { name: "Overview" })).toBeInTheDocument();
@@ -1351,11 +1408,13 @@ describe("merchant portal overview", () => {
     });
 
     render(
-      <QueryClientProvider client={queryClient}>
+      <ThemeProvider>
+        <QueryClientProvider client={queryClient}>
         <MemoryRouter initialEntries={["/demo/signup"]}>
           <App />
         </MemoryRouter>
-      </QueryClientProvider>
+        </QueryClientProvider>
+      </ThemeProvider>
     );
 
     fireEvent.change(await screen.findByLabelText("Your name"), { target: { value: "Casey Example" } });
@@ -1389,11 +1448,13 @@ describe("merchant portal overview", () => {
     });
 
     render(
-      <QueryClientProvider client={queryClient}>
+      <ThemeProvider>
+        <QueryClientProvider client={queryClient}>
         <MemoryRouter initialEntries={["/demo/transactions"]}>
           <App />
         </MemoryRouter>
-      </QueryClientProvider>
+        </QueryClientProvider>
+      </ThemeProvider>
     );
 
     expect(await screen.findByRole("heading", { name: "Transactions" })).toBeInTheDocument();
@@ -1433,11 +1494,13 @@ describe("merchant portal overview", () => {
     });
 
     render(
-      <QueryClientProvider client={queryClient}>
+      <ThemeProvider>
+        <QueryClientProvider client={queryClient}>
         <MemoryRouter initialEntries={["/admin"]}>
           <App />
         </MemoryRouter>
-      </QueryClientProvider>
+        </QueryClientProvider>
+      </ThemeProvider>
     );
 
     expect(await screen.findByRole("heading", { name: "Administrator sign in" })).toBeInTheDocument();
@@ -1489,11 +1552,13 @@ describe("merchant portal overview", () => {
     });
 
     render(
-      <QueryClientProvider client={queryClient}>
+      <ThemeProvider>
+        <QueryClientProvider client={queryClient}>
         <MemoryRouter initialEntries={["/admin"]}>
           <App />
         </MemoryRouter>
-      </QueryClientProvider>
+        </QueryClientProvider>
+      </ThemeProvider>
     );
 
     expect(await screen.findByRole("heading", { name: "System summary" })).toBeInTheDocument();

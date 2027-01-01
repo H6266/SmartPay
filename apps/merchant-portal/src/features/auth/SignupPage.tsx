@@ -1,21 +1,23 @@
 import { useState } from "react";
-import { ArrowRight, Lock, Mail, UserRound } from "lucide-react";
+import { ArrowRight, Check, Circle, Globe, Lock, Mail, UserRound } from "lucide-react";
 import { Link, useNavigate } from "react-router-dom";
 import { useQueryClient } from "@tanstack/react-query";
 import {
-  formatFirebaseAuthError,
-  signInWithGoogle,
-  signInWithOAuthProvider,
+  clearPendingLink,
+  getPendingLinkState,
+  signInWithSocialProvider,
   signUpWithEmailPassword,
-  type SmartPayOAuthProvider,
+  SmartPayAuthError,
+  SOCIAL_PROVIDER_LABELS,
+  type PendingAccountLink,
+  type SmartPaySocialProviderId,
 } from "../../lib/firebase";
 import { AuthSplitShell } from "../../components/auth/AuthSplitShell";
+import { SocialAuthSection } from "../../components/auth/SocialAuthSection";
 import {
-  AppleIcon,
-  GitHubIcon,
-  GoogleIcon,
-  MicrosoftIcon,
-} from "../../components/ui/AuthProviderIcons";
+  useAuthProviders,
+  type ResolvedSocialProvider,
+} from "../../components/auth/useAuthProviders";
 import { getPublicAuthLinks } from "./auth-links";
 import "./auth.css";
 
@@ -24,29 +26,51 @@ interface SignupPageProps {
 }
 
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const ONBOARDING_COUNTRY_KEY = "smartpay_signup_country";
 
-function getPasswordMeta(password: string): { score: number; label: string; color: string } {
-  if (!password) return { score: 0, label: "Use at least 8 characters", color: "" };
-  const classes = [
-    /[a-z]/.test(password),
-    /[A-Z]/.test(password),
-    /\d/.test(password),
-    /[^A-Za-z0-9]/.test(password),
-  ].filter(Boolean).length;
+export const SUPPORTED_COUNTRIES = [
+  { code: "GH", name: "Ghana", currency: "GHS" },
+  { code: "NG", name: "Nigeria", currency: "NGN" },
+  { code: "KE", name: "Kenya", currency: "KES" },
+  { code: "ZA", name: "South Africa", currency: "ZAR" },
+  { code: "UG", name: "Uganda", currency: "UGX" },
+  { code: "GB", name: "United Kingdom", currency: "GBP" },
+  { code: "US", name: "United States", currency: "USD" },
+  { code: "DE", name: "Germany (EU)", currency: "EUR" },
+  { code: "FR", name: "France (EU)", currency: "EUR" },
+  { code: "NL", name: "Netherlands (EU)", currency: "EUR" },
+] as const;
 
-  if (password.length >= 12 && classes >= 3) {
-    return { score: 4, label: "Strong password", color: "#10b981" };
+function getPasswordMeta(password: string): {
+  score: number;
+  label: string;
+  color: string;
+  checks: Array<{ id: string; label: string; met: boolean }>;
+} {
+  const checks = [
+    { id: "len", label: "At least 8 characters", met: password.length >= 8 },
+    { id: "upper", label: "One uppercase letter", met: /[A-Z]/.test(password) },
+    { id: "num", label: "One number", met: /\d/.test(password) },
+    { id: "sym", label: "One special character", met: /[^A-Za-z0-9]/.test(password) },
+  ];
+  const score = checks.filter((c) => c.met).length;
+
+  if (!password) return { score: 0, label: "Create a strong password", color: "", checks };
+  if (score === 4 && password.length >= 10) {
+    return { score: 4, label: "Strong password", color: "#059669", checks };
   }
-  if (password.length >= 10 && classes >= 2) {
-    return { score: 3, label: "Good password", color: "#06b6d4" };
-  }
-  if (password.length >= 8) {
-    return { score: 2, label: "Fair — add numbers or symbols", color: "#f59e0b" };
-  }
-  return { score: 1, label: "Too short — minimum 8 characters", color: "#ef4444" };
+  if (score >= 3) return { score: 3, label: "Good password", color: "#0284c7", checks };
+  if (score >= 2) return { score: 2, label: "Fair — meet all requirements below", color: "#d97706", checks };
+  return { score: 1, label: "Weak password", color: "#dc2626", checks };
+}
+
+function formatAlternativeHint(enabledLabels: string[]): string {
+  if (enabledLabels.length === 0) return "Email & Password";
+  return `${enabledLabels.join(", ")} or Email & Password`;
 }
 
 export default function SignupPage({ onLogin }: SignupPageProps) {
+  const [country, setCountry] = useState("GH");
   const [fullName, setFullName] = useState("");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -56,53 +80,97 @@ export default function SignupPage({ onLogin }: SignupPageProps) {
   const [error, setError] = useState("");
   const [info, setInfo] = useState("");
   const [activeAction, setActiveAction] = useState<string | null>(null);
+  const [setupGuideOpen, setSetupGuideOpen] = useState(false);
+  const [pendingLink, setPendingLink] = useState<PendingAccountLink | null>(() =>
+    getPendingLinkState()
+  );
 
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const { termsUrl, privacyUrl, supportUrl } = getPublicAuthLinks();
+  const authProviders = useAuthProviders();
   const isBusy = activeAction !== null;
   const strength = getPasswordMeta(password);
 
   const canSubmit =
-    fullName.trim().length > 0 &&
+    fullName.trim().length > 1 &&
     EMAIL_REGEX.test(email.trim()) &&
     password.length >= 8 &&
     password === confirmPassword &&
     acceptedPolicies &&
     !isBusy;
 
+  const persistSelectedCountry = () => {
+    try {
+      sessionStorage.setItem(ONBOARDING_COUNTRY_KEY, country);
+    } catch {
+      // Ignore storage errors in restricted frames.
+    }
+  };
+
   const completeSession = async () => {
+    persistSelectedCountry();
     await queryClient.invalidateQueries({ queryKey: ["portal-session"] });
     await queryClient.refetchQueries({ queryKey: ["portal-session"] });
     navigate("/", { replace: true });
   };
 
-  const handleGoogleSignUp = async () => {
+  const handleSocialSignUp = async (providerId: SmartPaySocialProviderId) => {
     setError("");
     setInfo("");
-    setActiveAction("google");
+    setActiveAction(providerId);
     try {
-      await signInWithGoogle();
+      const outcome = await signInWithSocialProvider(providerId, {
+        enabledAlternatives: authProviders.enabledLabels,
+      });
+      if (outcome.status === "redirecting") {
+        persistSelectedCountry();
+        setInfo(`Redirecting to ${SOCIAL_PROVIDER_LABELS[providerId]} sign-up…`);
+        return;
+      }
+      setPendingLink(null);
       await completeSession();
     } catch (err) {
-      setError(formatFirebaseAuthError(err, "Google"));
+      if (err instanceof SmartPayAuthError) {
+        if (err.detail.kind === "operation_not_allowed") {
+          authProviders.markUnavailable(providerId);
+          setSetupGuideOpen(true);
+          setError(err.detail.message);
+        } else if (err.detail.kind === "unauthorized_domain") {
+          setSetupGuideOpen(true);
+          setError(err.detail.message);
+        } else if (err.detail.kind === "account_conflict") {
+          setPendingLink(getPendingLinkState());
+          setInfo(err.detail.message);
+          if (err.detail.conflictEmail && !email) {
+            setEmail(err.detail.conflictEmail);
+          }
+        } else if (err.detail.kind === "popup_cancelled") {
+          setInfo(err.detail.message);
+        } else {
+          setError(err.detail.message);
+        }
+      } else {
+        setError(
+          err instanceof Error ? err.message : "Provider sign-up could not be completed."
+        );
+      }
     } finally {
       setActiveAction(null);
     }
   };
 
-  const handleOAuthSignUp = async (providerId: SmartPayOAuthProvider) => {
+  const handleMutedProvider = (provider: ResolvedSocialProvider) => {
     setError("");
-    setInfo("");
-    setActiveAction(providerId);
-    try {
-      await signInWithOAuthProvider(providerId);
-      await completeSession();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Provider sign-up could not be completed.");
-    } finally {
-      setActiveAction(null);
-    }
+    const alternatives = formatAlternativeHint(
+      authProviders.enabledLabels.filter(
+        (label) => label.toLowerCase() !== provider.label.toLowerCase()
+      )
+    );
+    setInfo(
+      `${provider.label} sign-up requires setup in Firebase Authentication first. Use ${alternatives} for now, or open the setup guide below.`
+    );
+    setSetupGuideOpen(true);
   };
 
   const handleEmailSignUp = async (event: React.FormEvent<HTMLFormElement>) => {
@@ -111,7 +179,7 @@ export default function SignupPage({ onLogin }: SignupPageProps) {
     setInfo("");
 
     if (!EMAIL_REGEX.test(email.trim())) {
-      setError("Enter a valid work email address.");
+      setError("Enter a valid email address.");
       return;
     }
     if (password.length < 8) {
@@ -130,7 +198,7 @@ export default function SignupPage({ onLogin }: SignupPageProps) {
     setActiveAction("email");
     try {
       await signUpWithEmailPassword(email, password, fullName);
-      setInfo("Account created and verification email dispatched. Redirecting to your workspace…");
+      setInfo("Account created! Taking you to business setup & verification…");
       await completeSession();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Account creation failed. Please try again.");
@@ -142,20 +210,23 @@ export default function SignupPage({ onLogin }: SignupPageProps) {
   return (
     <AuthSplitShell
       ariaLabel="Create a SmartPay account"
-      kicker="Launch In Minutes"
+      activeStep={1}
+      kicker="Open Your Global Account"
       headline={
         <>
-          Accept payments with <span>zero friction.</span>
+          Set up your account in <span>minutes.</span>
         </>
       }
-      description="Create your SmartPay workspace to spin up payment links, hosted checkout pages, fraud rules, customer billing, and live ledger tracking."
+      description="Create your profile, add business details, and finish live identity verification to unlock multi-currency balances and payouts."
       footer={
         <nav className="sp-auth-meta-links" aria-label="Workspace links">
           <Link to="/demo">Explore Merchant Demo</Link>
           {supportUrl ? (
             <>
               <span aria-hidden="true">·</span>
-              <a href={supportUrl} target="_blank" rel="noreferrer">Support</a>
+              <a href={supportUrl} target="_blank" rel="noreferrer">
+                Support
+              </a>
             </>
           ) : null}
         </nav>
@@ -165,15 +236,28 @@ export default function SignupPage({ onLogin }: SignupPageProps) {
         <button type="button" role="tab" aria-selected="false" className="sp-auth-tab" onClick={onLogin}>
           Sign in
         </button>
-        <button type="button" role="tab" aria-selected="true" className="sp-auth-tab sp-auth-tab-active">
+        <button
+          type="button"
+          role="tab"
+          aria-selected="true"
+          className="sp-auth-tab sp-auth-tab-active"
+        >
           Create account
         </button>
       </div>
 
-      <p className="sp-auth-eyebrow">Get Started</p>
-      <h1>Create your SmartPay account</h1>
+      <div className="sp-step-strip" aria-label="Onboarding progress">
+        <span>
+          <strong>Step 1 of 3</strong> · Create account
+        </span>
+        <div className="sp-step-bar-track" aria-hidden="true">
+          <div className="sp-step-bar-fill" style={{ transform: "scaleX(0.33)" }} />
+        </div>
+      </div>
+
+      <h1>Let&apos;s get you started</h1>
       <p className="sp-auth-subtitle">
-        Continue instantly with your preferred identity provider or create an account with email.
+        Continue with an enabled identity provider or register with your work email.
       </p>
 
       {error && (
@@ -182,52 +266,32 @@ export default function SignupPage({ onLogin }: SignupPageProps) {
         </div>
       )}
       {info && (
-        <div className="auth-notice auth-notice-success" role="status">
+        <div className="auth-notice auth-notice-info" role="status" aria-live="polite">
           {info}
         </div>
       )}
 
-      <div className="sp-oauth-grid" role="group" aria-label="Sign up with identity provider">
-        <button
-          type="button"
-          className="sp-oauth-btn sp-oauth-btn-featured"
-          disabled={isBusy}
-          onClick={() => void handleGoogleSignUp()}
-        >
-          <GoogleIcon />
-          <span>{activeAction === "google" ? "Connecting…" : "Google"}</span>
-        </button>
-
-        <button
-          type="button"
-          className="sp-oauth-btn"
-          disabled={isBusy}
-          onClick={() => void handleOAuthSignUp("apple.com")}
-        >
-          <AppleIcon />
-          <span>{activeAction === "apple.com" ? "Connecting…" : "Apple"}</span>
-        </button>
-
-        <button
-          type="button"
-          className="sp-oauth-btn"
-          disabled={isBusy}
-          onClick={() => void handleOAuthSignUp("microsoft.com")}
-        >
-          <MicrosoftIcon />
-          <span>{activeAction === "microsoft.com" ? "Connecting…" : "Microsoft"}</span>
-        </button>
-
-        <button
-          type="button"
-          className="sp-oauth-btn"
-          disabled={isBusy}
-          onClick={() => void handleOAuthSignUp("github.com")}
-        >
-          <GitHubIcon />
-          <span>{activeAction === "github.com" ? "Connecting…" : "GitHub"}</span>
-        </button>
-      </div>
+      <SocialAuthSection
+        mode="signup"
+        providers={authProviders.providers}
+        activeAction={activeAction}
+        isBusy={isBusy}
+        projectId={authProviders.projectId}
+        redirectHandlerUrl={authProviders.redirectHandlerUrl}
+        recommendedDomains={authProviders.recommendedDomains}
+        hasSetupNeeded={authProviders.hasSetupNeeded}
+        isRefreshing={authProviders.isRefreshing}
+        setupGuideOpen={setupGuideOpen}
+        onToggleSetupGuide={setSetupGuideOpen}
+        onSelectEnabled={(providerId) => void handleSocialSignUp(providerId)}
+        onSelectMuted={handleMutedProvider}
+        onRecheck={() => void authProviders.recheck()}
+        pendingLink={pendingLink}
+        onDismissPendingLink={() => {
+          clearPendingLink();
+          setPendingLink(null);
+        }}
+      />
 
       <div className="auth-divider">
         <span>Or sign up with email</span>
@@ -235,7 +299,24 @@ export default function SignupPage({ onLogin }: SignupPageProps) {
 
       <form onSubmit={handleEmailSignUp} noValidate>
         <div className="auth-field has-icon">
-          <label htmlFor="signup-name">Full name</label>
+          <label htmlFor="signup-country">Country of residence</label>
+          <Globe className="auth-field-icon" aria-hidden="true" />
+          <select
+            id="signup-country"
+            value={country}
+            onChange={(e) => setCountry(e.target.value)}
+            autoComplete="country"
+          >
+            {SUPPORTED_COUNTRIES.map((c) => (
+              <option key={c.code} value={c.code}>
+                {c.name} ({c.currency})
+              </option>
+            ))}
+          </select>
+        </div>
+
+        <div className="auth-field has-icon">
+          <label htmlFor="signup-name">Full legal name</label>
           <UserRound className="auth-field-icon" aria-hidden="true" />
           <input
             id="signup-name"
@@ -244,12 +325,12 @@ export default function SignupPage({ onLogin }: SignupPageProps) {
             maxLength={160}
             value={fullName}
             onChange={(e) => setFullName(e.target.value)}
-            placeholder="Alex Morgan"
+            placeholder="Exactly as shown on your ID"
           />
         </div>
 
         <div className="auth-field has-icon">
-          <label htmlFor="signup-email">Work email</label>
+          <label htmlFor="signup-email">Email address</label>
           <Mail className="auth-field-icon" aria-hidden="true" />
           <input
             id="signup-email"
@@ -260,7 +341,7 @@ export default function SignupPage({ onLogin }: SignupPageProps) {
             maxLength={320}
             value={email}
             onChange={(e) => setEmail(e.target.value)}
-            placeholder="alex@company.com"
+            placeholder="you@company.com"
           />
         </div>
 
@@ -275,7 +356,7 @@ export default function SignupPage({ onLogin }: SignupPageProps) {
             maxLength={128}
             value={password}
             onChange={(e) => setPassword(e.target.value)}
-            placeholder="At least 8 characters"
+            placeholder="Create a strong password"
           />
           <button
             className="auth-password-toggle"
@@ -301,6 +382,21 @@ export default function SignupPage({ onLogin }: SignupPageProps) {
               ))}
             </div>
             <p className="sp-strength-label">{strength.label}</p>
+            <ul className="sp-pw-checklist">
+              {strength.checks.map((check) => (
+                <li
+                  key={check.id}
+                  className={`sp-pw-check${check.met ? " is-met" : ""}`}
+                >
+                  {check.met ? (
+                    <Check size={12} strokeWidth={2.7} aria-hidden="true" />
+                  ) : (
+                    <Circle size={10} aria-hidden="true" />
+                  )}
+                  <span>{check.label}</span>
+                </li>
+              ))}
+            </ul>
           </div>
         </div>
 
@@ -331,16 +427,21 @@ export default function SignupPage({ onLogin }: SignupPageProps) {
           <span>
             I agree to SmartPay&apos;s{" "}
             {termsUrl ? (
-              <a href={termsUrl} target="_blank" rel="noreferrer">Terms of Service</a>
+              <a href={termsUrl} target="_blank" rel="noreferrer">
+                Terms of Service
+              </a>
             ) : (
               "Terms of Service"
             )}{" "}
             and{" "}
             {privacyUrl ? (
-              <a href={privacyUrl} target="_blank" rel="noreferrer">Privacy Policy</a>
+              <a href={privacyUrl} target="_blank" rel="noreferrer">
+                Privacy Policy
+              </a>
             ) : (
               "Privacy Policy"
-            )}.
+            )}
+            .
           </span>
         </label>
 
@@ -352,7 +453,7 @@ export default function SignupPage({ onLogin }: SignupPageProps) {
             </>
           ) : (
             <>
-              Create SmartPay account <ArrowRight size={16} />
+              Create account &amp; continue <ArrowRight size={16} />
             </>
           )}
         </button>
@@ -361,7 +462,7 @@ export default function SignupPage({ onLogin }: SignupPageProps) {
       <p className="auth-footer">
         Already have an account?{" "}
         <button className="auth-link" type="button" onClick={onLogin}>
-          Sign in
+          Log in
         </button>
       </p>
     </AuthSplitShell>

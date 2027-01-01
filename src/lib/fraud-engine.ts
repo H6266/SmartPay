@@ -34,6 +34,8 @@ export interface FraudEvaluationResult {
     customerCountry: string | null;
     velocity1hCount: number;
     dailyVolumeMinor: number;
+    customerDailyVolumeMinor: number;
+    customerPriorTxnCount: number;
     recentFailures30m: number;
   };
 }
@@ -58,32 +60,59 @@ export async function evaluateFraudRules(
 
   let velocity1hCount = 0;
   let recentFailures30m = 0;
+  let customerDailyVolumeMinor = 0;
+  let customerPriorTxnCount = 0;
 
   if (email) {
-    const [velRow] = await db
-      .select({ count: sql<number>`count(*)::int` })
-      .from(transactions)
-      .where(
-        and(
-          eq(transactions.merchantId, input.merchantId),
-          eq(transactions.customerEmail, email),
-          gte(transactions.createdAt, oneHourAgo)
-        )
-      );
-    velocity1hCount = Number(velRow?.count ?? 0);
-
-    const [failRow] = await db
-      .select({ count: sql<number>`count(*)::int` })
-      .from(transactions)
-      .where(
-        and(
-          eq(transactions.merchantId, input.merchantId),
-          eq(transactions.customerEmail, email),
-          eq(transactions.status, "failed"),
-          gte(transactions.createdAt, thirtyMinutesAgo)
-        )
-      );
-    recentFailures30m = Number(failRow?.count ?? 0);
+    const [velRow, failRow, custDailyRow, priorRow] = await Promise.all([
+      db
+        .select({ count: sql<number>`count(*)::int` })
+        .from(transactions)
+        .where(
+          and(
+            eq(transactions.merchantId, input.merchantId),
+            eq(transactions.customerEmail, email),
+            gte(transactions.createdAt, oneHourAgo)
+          )
+        ),
+      db
+        .select({ count: sql<number>`count(*)::int` })
+        .from(transactions)
+        .where(
+          and(
+            eq(transactions.merchantId, input.merchantId),
+            eq(transactions.customerEmail, email),
+            eq(transactions.status, "failed"),
+            gte(transactions.createdAt, thirtyMinutesAgo)
+          )
+        ),
+      db
+        .select({
+          total: sql<number>`coalesce(sum(${transactions.amountMinor}), 0)::bigint`,
+        })
+        .from(transactions)
+        .where(
+          and(
+            eq(transactions.merchantId, input.merchantId),
+            eq(transactions.customerEmail, email),
+            eq(transactions.currency, currency),
+            gte(transactions.createdAt, oneDayAgo)
+          )
+        ),
+      db
+        .select({ count: sql<number>`count(*)::int` })
+        .from(transactions)
+        .where(
+          and(
+            eq(transactions.merchantId, input.merchantId),
+            eq(transactions.customerEmail, email)
+          )
+        ),
+    ]);
+    velocity1hCount = Number(velRow[0]?.count ?? 0);
+    recentFailures30m = Number(failRow[0]?.count ?? 0);
+    customerDailyVolumeMinor = Number(custDailyRow[0]?.total ?? 0);
+    customerPriorTxnCount = Number(priorRow[0]?.count ?? 0);
   }
 
   const [dailyRow] = await db
@@ -183,6 +212,29 @@ export async function evaluateFraudRules(
         }
         break;
       }
+      case "daily_customer_volume_gt": {
+        if (
+          email &&
+          Number.isFinite(numericThreshold) &&
+          customerDailyVolumeMinor + input.amountMinor > numericThreshold
+        ) {
+          matched = true;
+          reason = `Customer 24-hour volume ${customerDailyVolumeMinor + input.amountMinor} exceeds ${numericThreshold} ${currency}`;
+        }
+        break;
+      }
+      case "new_email_high_amount": {
+        if (
+          email &&
+          customerPriorTxnCount === 0 &&
+          Number.isFinite(numericThreshold) &&
+          input.amountMinor > numericThreshold
+        ) {
+          matched = true;
+          reason = `First-time customer email attempting ${input.amountMinor} (above ${numericThreshold} ${currency})`;
+        }
+        break;
+      }
       case "rail_risk": {
         const rails = rawValue
           .split(",")
@@ -244,6 +296,8 @@ export async function evaluateFraudRules(
       customerCountry: country,
       velocity1hCount,
       dailyVolumeMinor,
+      customerDailyVolumeMinor,
+      customerPriorTxnCount,
       recentFailures30m,
     },
   };

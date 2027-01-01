@@ -1,5 +1,5 @@
 import crypto from "node:crypto";
-import { and, desc, eq, gte, ilike, lte, or, sql } from "drizzle-orm";
+import { and, desc, eq, gte, ilike, inArray, lte, or, sql } from "drizzle-orm";
 import { Router, type NextFunction, type Request, type Response } from "express";
 import { z, ZodError } from "zod";
 import { db, isDatabaseConfigured, isDatabaseUnavailableError } from "../db/index.ts";
@@ -56,10 +56,100 @@ import { appendAuditEvent, appendAuditEventInTx } from "../lib/audit-chain.ts";
 import { requireAndConsumeStepUpProof, userHasVerifiedMfa } from "../lib/transfer-guard.ts";
 import { walletApiRouter } from "./wallet-api.ts";
 import { securityKycRouter } from "./security-kyc-api.ts";
+import { operationsGapRouter } from "./operations-gap-api.ts";
+import { developerV1Router } from "./developer-v1-api.ts";
+import firebaseConfig from "../../firebase-applet-config.json";
+
+function parseBooleanFlag(value: string | undefined): boolean | undefined {
+  if (value === undefined) return undefined;
+  const normalized = value.trim().toLowerCase();
+  if (!normalized) return undefined;
+  if (["true", "1", "yes", "on"].includes(normalized)) return true;
+  if (["false", "0", "no", "off"].includes(normalized)) return false;
+  return undefined;
+}
+
+function extractHostname(rawUrl: string | undefined): string | null {
+  if (!rawUrl?.trim()) return null;
+  try {
+    const parsed = new URL(rawUrl.trim());
+    return parsed.hostname || null;
+  } catch {
+    return null;
+  }
+}
+
+function buildFirebaseAuthProvidersResponse() {
+  const projectId = firebaseConfig.projectId || "";
+  const authDomain = firebaseConfig.authDomain || (projectId ? `${projectId}.firebaseapp.com` : "");
+  const redirectHandlerUrl = authDomain ? `https://${authDomain}/__/auth/handler` : "";
+
+  const googleFlag = parseBooleanFlag(process.env["ERA_AUTH_ENABLE_GOOGLE"]);
+  const appleFlag = parseBooleanFlag(process.env["ERA_AUTH_ENABLE_APPLE"]);
+  const microsoftFlag = parseBooleanFlag(process.env["ERA_AUTH_ENABLE_MICROSOFT"]);
+  const githubFlag = parseBooleanFlag(process.env["ERA_AUTH_ENABLE_GITHUB"]);
+
+  const hasLinkedGoogle = Boolean(firebaseConfig.oAuthClientId?.trim());
+  const googleEnabled = googleFlag ?? hasLinkedGoogle;
+  const appleEnabled = appleFlag === true;
+  const microsoftEnabled = microsoftFlag === true;
+  const githubEnabled = githubFlag === true;
+
+  const domainCandidates = [
+    extractHostname(process.env["APP_URL"]),
+    extractHostname(process.env["ERA_PORTAL_ORIGIN"]),
+    "ais-dev-gcx4nmf5iwtngfdlmzyqj2-91131702200.europe-west2.run.app",
+    "ais-pre-gcx4nmf5iwtngfdlmzyqj2-91131702200.europe-west2.run.app",
+  ].filter((d): d is string => Boolean(d));
+
+  const recommendedDomains = Array.from(new Set(domainCandidates));
+
+  return {
+    projectId,
+    authDomain,
+    redirectHandlerUrl,
+    recommendedDomains,
+    providers: [
+      {
+        id: "google.com" as const,
+        label: "Google",
+        enabled: googleEnabled,
+        source: googleFlag !== undefined ? "env_flag" : hasLinkedGoogle ? "firebase_config" : "not_configured",
+        consoleHint:
+          "Enable Google under Firebase Console → Authentication → Sign-in method and confirm support email.",
+      },
+      {
+        id: "apple.com" as const,
+        label: "Apple",
+        enabled: appleEnabled,
+        source: appleFlag !== undefined ? "env_flag" : "not_configured",
+        consoleHint:
+          "Register an Apple Services ID with the Firebase handler URL, enable Apple in Firebase Console, then set ERA_AUTH_ENABLE_APPLE=true.",
+      },
+      {
+        id: "microsoft.com" as const,
+        label: "Microsoft",
+        enabled: microsoftEnabled,
+        source: microsoftFlag !== undefined ? "env_flag" : "not_configured",
+        consoleHint:
+          "Create a Microsoft Entra ID app with the Firebase callback URL, enable Microsoft in Firebase Console, then set ERA_AUTH_ENABLE_MICROSOFT=true.",
+      },
+      {
+        id: "github.com" as const,
+        label: "GitHub",
+        enabled: githubEnabled,
+        source: githubFlag !== undefined ? "env_flag" : "not_configured",
+        consoleHint:
+          "Create a GitHub OAuth App with the Firebase callback URL, enable GitHub in Firebase Console, then set ERA_AUTH_ENABLE_GITHUB=true.",
+      },
+    ],
+  };
+}
 
 export const eraApiRouter: Router = Router();
 eraApiRouter.use(walletApiRouter);
 eraApiRouter.use(securityKycRouter);
+eraApiRouter.use(operationsGapRouter);
 
 const CurrencyEnum = z.enum(SUPPORTED_CURRENCIES);
 const MethodEnum = z.enum(SUPPORTED_METHODS);
@@ -181,16 +271,28 @@ eraApiRouter.get("/ready", (_req: Request, res: Response) => {
 });
 
 eraApiRouter.get("/auth/oidc/status", (_req: Request, res: Response) => {
+  const status = buildFirebaseAuthProvidersResponse();
+  const byId = new Map(status.providers.map((p) => [p.id, p.enabled]));
   res.json({
     configured: true,
     sessionConfigured: true,
-    providers: { google: true, apple: false, microsoft: false, custom: false },
+    providers: {
+      google: byId.get("google.com") ?? false,
+      apple: byId.get("apple.com") ?? false,
+      microsoft: byId.get("microsoft.com") ?? false,
+      custom: false,
+    },
     missingConfiguration: {
       session: [],
       providers: { google: [], apple: [], microsoft: [], custom: [] },
     },
     invalidConfiguration: [],
   });
+});
+
+eraApiRouter.get("/auth/providers", (_req: Request, res: Response) => {
+  res.setHeader("Cache-Control", "no-store");
+  res.json(buildFirebaseAuthProvidersResponse());
 });
 
 eraApiRouter.get("/admin/auth/status", (_req: Request, res: Response) => {
@@ -313,6 +415,73 @@ eraApiRouter.get(
         enabledMethods: JSON.parse(link.enabledMethodsJson) as string[],
         active: link.active && !expired,
         expired,
+      },
+    });
+  })
+);
+
+eraApiRouter.get(
+  "/api/public/invoice/:id",
+  wrap(async (req, res) => {
+    const invoiceId = String(req.params.id ?? "").trim();
+    if (!invoiceId || invoiceId.length > 80) {
+      throw new EraHttpError(404, "not_found", "Invoice not found.");
+    }
+    const [row] = await db
+      .select({
+        invoice: invoices,
+        merchantName: merchants.name,
+        customerName: customers.name,
+      })
+      .from(invoices)
+      .innerJoin(merchants, eq(invoices.merchantId, merchants.id))
+      .innerJoin(customers, eq(invoices.customerId, customers.id))
+      .where(eq(invoices.id, invoiceId))
+      .limit(1);
+
+    if (!row || row.invoice.status === "draft") {
+      throw new EraHttpError(404, "not_found", "Invoice not found.");
+    }
+
+    const items = await db
+      .select({
+        id: invoiceItems.id,
+        description: invoiceItems.description,
+        quantity: invoiceItems.quantity,
+        unitPriceMinor: invoiceItems.unitPriceMinor,
+        lineTotalMinor: invoiceItems.lineTotalMinor,
+      })
+      .from(invoiceItems)
+      .where(eq(invoiceItems.invoiceId, row.invoice.id));
+
+    const todayStr = new Date().toISOString().slice(0, 10);
+    const isOverdue = row.invoice.status === "open" && row.invoice.dueDate < todayStr;
+
+    res.json({
+      invoice: {
+        id: row.invoice.id,
+        invoiceNumber: row.invoice.invoiceNumber,
+        merchantName: row.merchantName,
+        customerName: row.customerName,
+        currency: row.invoice.currency,
+        dueDate: row.invoice.dueDate,
+        subtotalMinor: String(row.invoice.subtotalMinor),
+        taxRateBps: row.invoice.taxRateBps,
+        taxMinor: String(row.invoice.taxMinor),
+        totalMinor: String(row.invoice.totalMinor),
+        status: row.invoice.status,
+        isOverdue,
+        checkoutSessionId: row.invoice.checkoutSessionId,
+        notes: row.invoice.notes,
+        paidAt: row.invoice.paidAt?.toISOString() ?? null,
+        createdAt: row.invoice.createdAt.toISOString(),
+        items: items.map((i) => ({
+          id: i.id,
+          description: i.description,
+          quantity: i.quantity,
+          unitPriceMinor: String(i.unitPriceMinor),
+          lineTotalMinor: String(i.lineTotalMinor),
+        })),
       },
     });
   })
@@ -2354,6 +2523,109 @@ eraApiRouter.post(
   })
 );
 
+function todayIsoDate(): string {
+  return new Date().toISOString().slice(0, 10);
+}
+
+function generateInvoiceNumber(): string {
+  return `ERA-${new Date().getFullYear()}-${crypto.randomBytes(2).toString("hex").toUpperCase()}`;
+}
+
+eraApiRouter.get(
+  "/api/invoices/summary",
+  requireFirebaseAuth,
+  requireScope("payments:read"),
+  wrap(async (req, res) => {
+    const ctx = req.eraAuth!;
+    const rows = await db
+      .select({
+        currency: invoices.currency,
+        dueDate: invoices.dueDate,
+        status: invoices.status,
+        totalMinor: invoices.totalMinor,
+      })
+      .from(invoices)
+      .where(eq(invoices.merchantId, ctx.selectedMerchantId));
+
+    const todayStr = todayIsoDate();
+    let draftCount = 0;
+    let openCount = 0;
+    let overdueCount = 0;
+    let paidCount = 0;
+    let voidCount = 0;
+
+    const currencyMap = new Map<
+      string,
+      {
+        currency: string;
+        draftMinor: bigint;
+        openMinor: bigint;
+        overdueMinor: bigint;
+        paidMinor: bigint;
+        voidMinor: bigint;
+      }
+    >();
+
+    for (const row of rows) {
+      const amt = BigInt(row.totalMinor ?? 0);
+      let bucket = currencyMap.get(row.currency);
+      if (!bucket) {
+        bucket = {
+          currency: row.currency,
+          draftMinor: 0n,
+          openMinor: 0n,
+          overdueMinor: 0n,
+          paidMinor: 0n,
+          voidMinor: 0n,
+        };
+        currencyMap.set(row.currency, bucket);
+      }
+
+      if (row.status === "draft") {
+        draftCount += 1;
+        bucket.draftMinor += amt;
+      } else if (row.status === "open") {
+        openCount += 1;
+        bucket.openMinor += amt;
+        if (row.dueDate < todayStr) {
+          overdueCount += 1;
+          bucket.overdueMinor += amt;
+        }
+      } else if (row.status === "paid") {
+        paidCount += 1;
+        bucket.paidMinor += amt;
+      } else if (row.status === "void") {
+        voidCount += 1;
+        bucket.voidMinor += amt;
+      }
+    }
+
+    const collectible = openCount + paidCount;
+    const collectionRatePct =
+      collectible > 0 ? Math.round((paidCount / collectible) * 1000) / 10 : 0;
+
+    res.json({
+      summary: {
+        totalCount: rows.length,
+        draftCount,
+        openCount,
+        overdueCount,
+        paidCount,
+        voidCount,
+        collectionRatePct,
+        byCurrency: Array.from(currencyMap.values()).map((c) => ({
+          currency: c.currency,
+          draftMinor: c.draftMinor.toString(),
+          openMinor: c.openMinor.toString(),
+          overdueMinor: c.overdueMinor.toString(),
+          paidMinor: c.paidMinor.toString(),
+          voidMinor: c.voidMinor.toString(),
+        })),
+      },
+    });
+  })
+);
+
 eraApiRouter.get(
   "/api/invoices",
   requireFirebaseAuth,
@@ -2365,24 +2637,42 @@ eraApiRouter.get(
         invoice: invoices,
         customerName: customers.name,
         customerEmail: customers.email,
+        customerPhone: customers.phone,
+        customerCountry: customers.country,
       })
       .from(invoices)
       .innerJoin(customers, eq(invoices.customerId, customers.id))
       .where(eq(invoices.merchantId, ctx.selectedMerchantId))
       .orderBy(desc(invoices.createdAt));
 
-    const results = await Promise.all(
-      invRows.map(async ({ invoice, customerName, customerEmail }) => {
-        const items = await db
-          .select()
-          .from(invoiceItems)
-          .where(eq(invoiceItems.invoiceId, invoice.id));
+    const invoiceIds = invRows.map((r) => r.invoice.id);
+    const allItems =
+      invoiceIds.length > 0
+        ? await db
+            .select()
+            .from(invoiceItems)
+            .where(inArray(invoiceItems.invoiceId, invoiceIds))
+        : [];
+    const itemsByInvoice = new Map<string, typeof allItems>();
+    for (const item of allItems) {
+      const list = itemsByInvoice.get(item.invoiceId) ?? [];
+      list.push(item);
+      itemsByInvoice.set(item.invoiceId, list);
+    }
+
+    const todayStr = todayIsoDate();
+    const results = invRows.map(
+      ({ invoice, customerName, customerEmail, customerPhone, customerCountry }) => {
+        const items = itemsByInvoice.get(invoice.id) ?? [];
+        const isOverdue = invoice.status === "open" && invoice.dueDate < todayStr;
         return {
           id: invoice.id,
           invoiceNumber: invoice.invoiceNumber,
           customerId: invoice.customerId,
           customerName,
           customerEmail,
+          customerPhone,
+          customerCountry,
           currency: invoice.currency,
           dueDate: invoice.dueDate,
           subtotalMinor: String(invoice.subtotalMinor),
@@ -2390,10 +2680,12 @@ eraApiRouter.get(
           taxMinor: String(invoice.taxMinor),
           totalMinor: String(invoice.totalMinor),
           status: invoice.status,
+          isOverdue,
           checkoutSessionId: invoice.checkoutSessionId,
           notes: invoice.notes,
           paidAt: invoice.paidAt?.toISOString() ?? null,
           createdAt: invoice.createdAt.toISOString(),
+          updatedAt: invoice.updatedAt.toISOString(),
           items: items.map((i) => ({
             id: i.id,
             description: i.description,
@@ -2402,12 +2694,18 @@ eraApiRouter.get(
             lineTotalMinor: String(i.lineTotalMinor),
           })),
         };
-      })
+      }
     );
 
     res.json({ invoices: results });
   })
 );
+
+const InvoiceItemSchema = z.object({
+  description: z.string().trim().min(1).max(200),
+  quantity: z.number().int().min(1).max(10_000),
+  unitPriceMinor: z.number().int().positive().max(900_000_000_000),
+});
 
 eraApiRouter.post(
   "/api/invoices",
@@ -2423,16 +2721,11 @@ eraApiRouter.post(
         taxRateBps: z.number().int().min(0).max(5000).default(0),
         notes: z.string().trim().max(500).optional(),
         issueImmediately: z.boolean().default(false),
-        enabledMethods: z.array(MethodEnum).min(1).default(["card", "mobile_money", "bank_transfer", "digital_wallet", "smartpay_wallet"]),
-        items: z
-          .array(
-            z.object({
-              description: z.string().trim().min(1).max(200),
-              quantity: z.number().int().min(1).max(10_000),
-              unitPriceMinor: z.number().int().positive().max(900_000_000_000),
-            })
-          )
-          .min(1),
+        enabledMethods: z
+          .array(MethodEnum)
+          .min(1)
+          .default(["card", "mobile_money", "bank_transfer", "digital_wallet", "smartpay_wallet"]),
+        items: z.array(InvoiceItemSchema).min(1).max(50),
       })
       .parse(req.body);
 
@@ -2458,10 +2751,7 @@ eraApiRouter.post(
     const totalMinor = subtotalMinor + taxMinor;
 
     const invoiceId = `inv_${crypto.randomUUID().replace(/-/g, "").slice(0, 14)}`;
-    const invoiceNumber = `ERA-${new Date().getFullYear()}-${crypto
-      .randomBytes(2)
-      .toString("hex")
-      .toUpperCase()}`;
+    const invoiceNumber = generateInvoiceNumber();
 
     const sessionId = body.issueImmediately
       ? `cs_${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`
@@ -2512,6 +2802,17 @@ eraApiRouter.post(
       }
     });
 
+    await appendAuditEvent({
+      merchantId: ctx.selectedMerchantId,
+      actorUid: ctx.firebaseUid,
+      actorEmail: ctx.email,
+      action: body.issueImmediately ? "invoice.created_and_issued" : "invoice.created",
+      resourceType: "invoice",
+      resourceId: invoiceId,
+      summary: `${body.issueImmediately ? "Created and issued" : "Created draft"} invoice ${invoiceNumber}`,
+      afterState: { invoiceNumber, currency: body.currency, totalMinor, status: body.issueImmediately ? "open" : "draft" },
+    }).catch(() => {});
+
     res.status(201).json({
       id: invoiceId,
       invoiceNumber,
@@ -2519,6 +2820,112 @@ eraApiRouter.post(
       totalMinor: String(totalMinor),
       checkoutSessionId: sessionId,
     });
+  })
+);
+
+eraApiRouter.patch(
+  "/api/invoices/:id",
+  requireFirebaseAuth,
+  requireScope("payments:write"),
+  wrap(async (req, res) => {
+    const ctx = req.eraAuth!;
+    const invoiceId = String(req.params.id);
+    const body = z
+      .object({
+        customerId: z.string().min(1).optional(),
+        currency: CurrencyEnum.optional(),
+        dueDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+        taxRateBps: z.number().int().min(0).max(5000).optional(),
+        notes: z.string().trim().max(500).nullable().optional(),
+        items: z.array(InvoiceItemSchema).min(1).max(50).optional(),
+      })
+      .parse(req.body);
+
+    const [existing] = await db
+      .select()
+      .from(invoices)
+      .where(and(eq(invoices.id, invoiceId), eq(invoices.merchantId, ctx.selectedMerchantId)))
+      .limit(1);
+    if (!existing) throw new EraHttpError(404, "not_found", "Invoice not found.");
+    if (existing.status !== "draft") {
+      throw new EraHttpError(409, "invalid_state", "Only draft invoices can be edited.");
+    }
+
+    if (body.customerId && body.customerId !== existing.customerId) {
+      const [cust] = await db
+        .select({ id: customers.id })
+        .from(customers)
+        .where(
+          and(eq(customers.id, body.customerId), eq(customers.merchantId, ctx.selectedMerchantId))
+        )
+        .limit(1);
+      if (!cust) throw new EraHttpError(404, "not_found", "Customer not found.");
+    }
+
+    const existingItems = await db
+      .select()
+      .from(invoiceItems)
+      .where(eq(invoiceItems.invoiceId, existing.id));
+
+    const effectiveItems =
+      body.items ??
+      existingItems.map((i) => ({
+        description: i.description,
+        quantity: i.quantity,
+        unitPriceMinor: Number(i.unitPriceMinor),
+      }));
+
+    const subtotalMinor = effectiveItems.reduce(
+      (sum, item) => sum + item.quantity * item.unitPriceMinor,
+      0
+    );
+    const taxRateBps = body.taxRateBps ?? existing.taxRateBps;
+    const taxMinor = Math.round((subtotalMinor * taxRateBps) / 10_000);
+    const totalMinor = subtotalMinor + taxMinor;
+
+    await db.transaction(async (tx) => {
+      if (body.items) {
+        await tx.delete(invoiceItems).where(eq(invoiceItems.invoiceId, existing.id));
+        await tx.insert(invoiceItems).values(
+          body.items.map((item) => ({
+            id: crypto.randomUUID(),
+            invoiceId: existing.id,
+            description: item.description,
+            quantity: item.quantity,
+            unitPriceMinor: item.unitPriceMinor,
+            lineTotalMinor: item.quantity * item.unitPriceMinor,
+          }))
+        );
+      }
+
+      await tx
+        .update(invoices)
+        .set({
+          customerId: body.customerId ?? existing.customerId,
+          currency: body.currency ?? existing.currency,
+          dueDate: body.dueDate ?? existing.dueDate,
+          taxRateBps,
+          subtotalMinor,
+          taxMinor,
+          totalMinor,
+          notes: body.notes !== undefined ? body.notes : existing.notes,
+          updatedAt: new Date(),
+        })
+        .where(eq(invoices.id, existing.id));
+    });
+
+    await appendAuditEvent({
+      merchantId: ctx.selectedMerchantId,
+      actorUid: ctx.firebaseUid,
+      actorEmail: ctx.email,
+      action: "invoice.updated",
+      resourceType: "invoice",
+      resourceId: existing.id,
+      summary: `Updated draft invoice ${existing.invoiceNumber}`,
+      afterState: { currency: body.currency ?? existing.currency, taxRateBps, totalMinor },
+    }).catch(() => {});
+
+    res.json({ id: existing.id, status: existing.status, totalMinor: String(totalMinor) });
   })
 );
 
@@ -2543,6 +2950,12 @@ eraApiRouter.post(
       throw new EraHttpError(409, "invalid_state", "Only draft invoices can be issued.");
     }
 
+    const [customer] = await db
+      .select({ email: customers.email })
+      .from(customers)
+      .where(eq(customers.id, invoice.customerId))
+      .limit(1);
+
     const sessionId = `cs_${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`;
     await db.transaction(async (tx) => {
       await tx.insert(checkoutSessions).values({
@@ -2553,7 +2966,17 @@ eraApiRouter.post(
         amountMinor: invoice.totalMinor,
         currency: invoice.currency,
         description: `Invoice ${invoice.invoiceNumber}`,
-        enabledMethodsJson: JSON.stringify(["card", "mobile_money", "bank_transfer", "digital_wallet", "ussd", "qr", "tap", "smartpay_wallet"]),
+        enabledMethodsJson: JSON.stringify([
+          "card",
+          "mobile_money",
+          "bank_transfer",
+          "digital_wallet",
+          "ussd",
+          "qr",
+          "tap",
+          "smartpay_wallet",
+        ]),
+        customerEmail: customer?.email ?? null,
         status: "open",
         expiresAt: new Date(Date.now() + 30 * 86_400_000),
       });
@@ -2563,7 +2986,241 @@ eraApiRouter.post(
         .where(eq(invoices.id, invoice.id));
     });
 
+    await appendAuditEvent({
+      merchantId: ctx.selectedMerchantId,
+      actorUid: ctx.firebaseUid,
+      actorEmail: ctx.email,
+      action: "invoice.issued",
+      resourceType: "invoice",
+      resourceId: invoice.id,
+      summary: `Issued invoice ${invoice.invoiceNumber} with checkout session ${sessionId}`,
+      afterState: { status: "open", checkoutSessionId: sessionId },
+    }).catch(() => {});
+
     res.json({ id: invoice.id, status: "open", checkoutSessionId: sessionId });
+  })
+);
+
+eraApiRouter.post(
+  "/api/invoices/:id/duplicate",
+  requireFirebaseAuth,
+  requireScope("payments:write"),
+  wrap(async (req, res) => {
+    const ctx = req.eraAuth!;
+    const [source] = await db
+      .select()
+      .from(invoices)
+      .where(
+        and(
+          eq(invoices.id, String(req.params.id)),
+          eq(invoices.merchantId, ctx.selectedMerchantId)
+        )
+      )
+      .limit(1);
+    if (!source) throw new EraHttpError(404, "not_found", "Invoice not found.");
+
+    const sourceItems = await db
+      .select()
+      .from(invoiceItems)
+      .where(eq(invoiceItems.invoiceId, source.id));
+
+    const newId = `inv_${crypto.randomUUID().replace(/-/g, "").slice(0, 14)}`;
+    const newNumber = generateInvoiceNumber();
+
+    await db.transaction(async (tx) => {
+      await tx.insert(invoices).values({
+        id: newId,
+        merchantId: ctx.selectedMerchantId,
+        customerId: source.customerId,
+        invoiceNumber: newNumber,
+        currency: source.currency,
+        dueDate: source.dueDate,
+        subtotalMinor: source.subtotalMinor,
+        taxRateBps: source.taxRateBps,
+        taxMinor: source.taxMinor,
+        totalMinor: source.totalMinor,
+        status: "draft",
+        checkoutSessionId: null,
+        notes: source.notes,
+      });
+
+      if (sourceItems.length > 0) {
+        await tx.insert(invoiceItems).values(
+          sourceItems.map((i) => ({
+            id: crypto.randomUUID(),
+            invoiceId: newId,
+            description: i.description,
+            quantity: i.quantity,
+            unitPriceMinor: i.unitPriceMinor,
+            lineTotalMinor: i.lineTotalMinor,
+          }))
+        );
+      }
+    });
+
+    await appendAuditEvent({
+      merchantId: ctx.selectedMerchantId,
+      actorUid: ctx.firebaseUid,
+      actorEmail: ctx.email,
+      action: "invoice.duplicated",
+      resourceType: "invoice",
+      resourceId: newId,
+      summary: `Duplicated invoice ${source.invoiceNumber} to draft ${newNumber}`,
+      afterState: { sourceInvoiceId: source.id, invoiceNumber: newNumber },
+    }).catch(() => {});
+
+    res.status(201).json({ id: newId, invoiceNumber: newNumber, status: "draft" });
+  })
+);
+
+eraApiRouter.post(
+  "/api/invoices/:id/mark-paid",
+  requireFirebaseAuth,
+  requireScope("payments:write"),
+  wrap(async (req, res) => {
+    const ctx = req.eraAuth!;
+    const body = z
+      .object({
+        reference: z.string().trim().max(120).optional(),
+        note: z.string().trim().max(300).optional(),
+      })
+      .parse(req.body ?? {});
+
+    const [invoice] = await db
+      .select()
+      .from(invoices)
+      .where(
+        and(
+          eq(invoices.id, String(req.params.id)),
+          eq(invoices.merchantId, ctx.selectedMerchantId)
+        )
+      )
+      .limit(1);
+    if (!invoice) throw new EraHttpError(404, "not_found", "Invoice not found.");
+    if (invoice.status === "paid") {
+      throw new EraHttpError(409, "invalid_state", "Invoice is already paid.");
+    }
+    if (invoice.status === "void") {
+      throw new EraHttpError(409, "invalid_state", "Voided invoices cannot be marked paid.");
+    }
+
+    const paidAt = new Date();
+    const extraParts = [
+      body.reference ? `Ref: ${body.reference}` : null,
+      body.note ? body.note : null,
+    ].filter(Boolean);
+    const manualTag = extraParts.length > 0 ? `[Marked paid manually — ${extraParts.join(" · ")}]` : "[Marked paid manually]";
+    const updatedNotes = [invoice.notes?.trim(), manualTag].filter(Boolean).join("\n");
+
+    await db.transaction(async (tx) => {
+      await tx
+        .update(invoices)
+        .set({
+          status: "paid",
+          paidAt,
+          notes: updatedNotes.slice(0, 500),
+          updatedAt: paidAt,
+        })
+        .where(eq(invoices.id, invoice.id));
+
+      if (invoice.checkoutSessionId) {
+        await tx
+          .update(checkoutSessions)
+          .set({ status: "completed", completedAt: paidAt })
+          .where(
+            and(
+              eq(checkoutSessions.id, invoice.checkoutSessionId),
+              eq(checkoutSessions.merchantId, ctx.selectedMerchantId),
+              eq(checkoutSessions.status, "open")
+            )
+          );
+      }
+    });
+
+    await appendAuditEvent({
+      merchantId: ctx.selectedMerchantId,
+      actorUid: ctx.firebaseUid,
+      actorEmail: ctx.email,
+      action: "invoice.marked_paid",
+      resourceType: "invoice",
+      resourceId: invoice.id,
+      summary: `Marked invoice ${invoice.invoiceNumber} as paid manually`,
+      afterState: { status: "paid", reference: body.reference ?? null, paidAt: paidAt.toISOString() },
+    }).catch(() => {});
+
+    res.json({ id: invoice.id, status: "paid", paidAt: paidAt.toISOString() });
+  })
+);
+
+eraApiRouter.post(
+  "/api/invoices/:id/remind",
+  requireFirebaseAuth,
+  requireScope("payments:write"),
+  wrap(async (req, res) => {
+    const ctx = req.eraAuth!;
+    const [row] = await db
+      .select({
+        invoice: invoices,
+        customerName: customers.name,
+        customerEmail: customers.email,
+        merchantName: merchants.name,
+      })
+      .from(invoices)
+      .innerJoin(customers, eq(invoices.customerId, customers.id))
+      .innerJoin(merchants, eq(invoices.merchantId, merchants.id))
+      .where(
+        and(
+          eq(invoices.id, String(req.params.id)),
+          eq(invoices.merchantId, ctx.selectedMerchantId)
+        )
+      )
+      .limit(1);
+
+    if (!row) throw new EraHttpError(404, "not_found", "Invoice not found.");
+    if (row.invoice.status !== "open") {
+      throw new EraHttpError(409, "invalid_state", "Reminders can only be prepared for open invoices.");
+    }
+
+    const origin =
+      process.env["APP_URL"]?.trim() ||
+      process.env["ERA_PORTAL_ORIGIN"]?.trim() ||
+      `${req.protocol}://${req.get("host")}`;
+    const checkoutUrl = row.invoice.checkoutSessionId
+      ? `${origin.replace(/\/$/, "")}/checkout/${row.invoice.checkoutSessionId}`
+      : null;
+
+    const formattedAmount = `${(Number(row.invoice.totalMinor) / 100).toFixed(2)} ${row.invoice.currency}`;
+    const isOverdue = row.invoice.dueDate < todayIsoDate();
+    const subject = `${isOverdue ? "Overdue reminder" : "Payment reminder"}: Invoice ${row.invoice.invoiceNumber} from ${row.merchantName}`;
+    const bodyText = [
+      `Hi ${row.customerName},`,
+      ``,
+      `This is a friendly reminder that invoice ${row.invoice.invoiceNumber} for ${formattedAmount} is ${isOverdue ? "past due" : "due"} on ${row.invoice.dueDate}.`,
+      ...(checkoutUrl ? [``, `You can review and pay securely online here:`, checkoutUrl] : []),
+      ``,
+      `Thank you,`,
+      row.merchantName,
+    ].join("\n");
+
+    await appendAuditEvent({
+      merchantId: ctx.selectedMerchantId,
+      actorUid: ctx.firebaseUid,
+      actorEmail: ctx.email,
+      action: "invoice.reminder_prepared",
+      resourceType: "invoice",
+      resourceId: row.invoice.id,
+      summary: `Prepared payment reminder email for invoice ${row.invoice.invoiceNumber}`,
+      afterState: { recipientEmail: row.customerEmail, isOverdue },
+    }).catch(() => {});
+
+    res.json({
+      id: row.invoice.id,
+      invoiceNumber: row.invoice.invoiceNumber,
+      recipientEmail: row.customerEmail,
+      subject,
+      body: bodyText,
+      checkoutUrl,
+    });
   })
 );
 
@@ -2587,11 +3244,80 @@ eraApiRouter.post(
     if (invoice.status === "paid") {
       throw new EraHttpError(409, "invalid_state", "Paid invoices cannot be voided.");
     }
-    await db
-      .update(invoices)
-      .set({ status: "void", updatedAt: new Date() })
-      .where(eq(invoices.id, invoice.id));
+
+    await db.transaction(async (tx) => {
+      await tx
+        .update(invoices)
+        .set({ status: "void", updatedAt: new Date() })
+        .where(eq(invoices.id, invoice.id));
+
+      if (invoice.checkoutSessionId) {
+        await tx
+          .update(checkoutSessions)
+          .set({ status: "expired" })
+          .where(
+            and(
+              eq(checkoutSessions.id, invoice.checkoutSessionId),
+              eq(checkoutSessions.merchantId, ctx.selectedMerchantId),
+              eq(checkoutSessions.status, "open")
+            )
+          );
+      }
+    });
+
+    await appendAuditEvent({
+      merchantId: ctx.selectedMerchantId,
+      actorUid: ctx.firebaseUid,
+      actorEmail: ctx.email,
+      action: "invoice.voided",
+      resourceType: "invoice",
+      resourceId: invoice.id,
+      summary: `Voided invoice ${invoice.invoiceNumber}`,
+      afterState: { status: "void" },
+    }).catch(() => {});
+
     res.json({ id: invoice.id, status: "void" });
+  })
+);
+
+eraApiRouter.delete(
+  "/api/invoices/:id",
+  requireFirebaseAuth,
+  requireScope("payments:write"),
+  wrap(async (req, res) => {
+    const ctx = req.eraAuth!;
+    const [invoice] = await db
+      .select()
+      .from(invoices)
+      .where(
+        and(
+          eq(invoices.id, String(req.params.id)),
+          eq(invoices.merchantId, ctx.selectedMerchantId)
+        )
+      )
+      .limit(1);
+    if (!invoice) throw new EraHttpError(404, "not_found", "Invoice not found.");
+    if (invoice.status !== "draft") {
+      throw new EraHttpError(
+        409,
+        "invalid_state",
+        "Only draft invoices can be deleted. Void open invoices instead."
+      );
+    }
+
+    await db.delete(invoices).where(eq(invoices.id, invoice.id));
+
+    await appendAuditEvent({
+      merchantId: ctx.selectedMerchantId,
+      actorUid: ctx.firebaseUid,
+      actorEmail: ctx.email,
+      action: "invoice.deleted",
+      resourceType: "invoice",
+      resourceId: invoice.id,
+      summary: `Deleted draft invoice ${invoice.invoiceNumber}`,
+    }).catch(() => {});
+
+    res.status(204).end();
   })
 );
 
@@ -2631,6 +3357,8 @@ eraApiRouter.post(
           "email_blocked",
           "velocity_1h_count",
           "daily_volume_gt",
+          "daily_customer_volume_gt",
+          "new_email_high_amount",
           "recent_failures_gt",
           "rail_risk",
         ]),
@@ -2644,7 +3372,9 @@ eraApiRouter.post(
     const operator =
       body.ruleType === "amount_gt" ||
       body.ruleType === "velocity_1h_count" ||
-      body.ruleType === "daily_volume_gt"
+      body.ruleType === "daily_volume_gt" ||
+      body.ruleType === "daily_customer_volume_gt" ||
+      body.ruleType === "new_email_high_amount"
         ? "gt"
         : body.ruleType === "amount_gte" || body.ruleType === "recent_failures_gt"
           ? "gte"
@@ -3071,3 +3801,5 @@ eraApiRouter.use("/v1/businesses", (_req: Request, res: Response) => {
       "Business onboarding and KYB endpoints are not yet migrated into the unified server.",
   });
 });
+
+eraApiRouter.use("/v1", developerV1Router);

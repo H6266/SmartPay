@@ -1,10 +1,14 @@
 import { useEffect, useState, type FormEvent } from "react";
+import { ArrowRight, CheckCircle2, Globe } from "lucide-react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useNavigate } from "react-router-dom";
+import { Link, useNavigate } from "react-router-dom";
 import { portalApi, type PortalOnboardingBusiness } from "../../api";
 import { usePortalSession } from "../../session-context";
 import { AuthSplitShell } from "../../components/auth/AuthSplitShell";
+import { SUPPORTED_COUNTRIES } from "./SignupPage";
 import "./auth.css";
+
+const ONBOARDING_COUNTRY_KEY = "smartpay_signup_country";
 
 type BusinessForm = {
   legalName: string;
@@ -14,29 +18,41 @@ type BusinessForm = {
   industry: string;
 };
 
-const emptyForm: BusinessForm = {
-  legalName: "",
-  tradingName: "",
-  country: "",
-  businessType: "",
-  industry: "",
-};
+function getInitialCountry(): string {
+  try {
+    const saved = sessionStorage.getItem(ONBOARDING_COUNTRY_KEY);
+    if (saved && /^[A-Z]{2}$/.test(saved)) return saved;
+  } catch {
+    // Ignore storage errors.
+  }
+  return "GH";
+}
 
 export default function OnboardingPage() {
   const session = usePortalSession();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
-  const [form, setForm] = useState(emptyForm);
+  const [form, setForm] = useState<BusinessForm>(() => ({
+    legalName: "",
+    tradingName: "",
+    country: getInitialCountry(),
+    businessType: "",
+    industry: "",
+  }));
   const [logoutError, setLogoutError] = useState("");
+
   const businessQuery = useQuery({
     queryKey: ["portal-onboarding-business"],
     queryFn: portalApi.getOnboardingBusiness,
     retry: false,
   });
+
   const submitMutation = useMutation({
-    mutationFn: (details: BusinessForm & {
-      businessType: PortalOnboardingBusiness["businessType"];
-    }) =>
+    mutationFn: (
+      details: BusinessForm & {
+        businessType: PortalOnboardingBusiness["businessType"];
+      }
+    ) =>
       portalApi.submitOnboardingBusiness(
         {
           legalName: details.legalName,
@@ -83,7 +99,7 @@ export default function OnboardingPage() {
 
   if (businessQuery.isPending) {
     return (
-      <AuthSplitShell ariaLabel="Loading SmartPay onboarding">
+      <AuthSplitShell ariaLabel="Loading SmartPay onboarding" activeStep={2}>
         <p className="sp-auth-subtitle" role="status">
           Loading your onboarding details…
         </p>
@@ -93,12 +109,34 @@ export default function OnboardingPage() {
 
   const savedBusiness = businessQuery.data?.business;
   return (
-    <AuthSplitShell ariaLabel="SmartPay business onboarding">
-      <p className="sp-auth-eyebrow">Business Onboarding</p>
-      <h1>Tell us about your business</h1>
+    <AuthSplitShell
+      ariaLabel="SmartPay business onboarding"
+      activeStep={savedBusiness ? 3 : 2}
+      kicker="Almost Ready"
+      headline={
+        <>
+          Verify once, transact <span>worldwide.</span>
+        </>
+      }
+      description="Complete your business profile and proceed to live ID scanning and selfie verification to unlock full payment limits."
+    >
+      <div className="sp-step-strip" aria-label="Onboarding progress">
+        <span>
+          <strong>Step {savedBusiness ? "3" : "2"} of 3</strong> ·{" "}
+          {savedBusiness ? "Ready for verification" : "Business profile"}
+        </span>
+        <div className="sp-step-bar-track" aria-hidden="true">
+          <div
+            className="sp-step-bar-fill"
+            style={{ transform: savedBusiness ? "scaleX(0.85)" : "scaleX(0.66)" }}
+          />
+        </div>
+      </div>
+
+      <h1>{savedBusiness ? "Profile saved" : "Tell us about your business"}</h1>
       <p className="sp-auth-subtitle">
-        Signed in as <strong>{session.user.email}</strong>. Complete your profile to unlock live
-        SmartPay verification and settlement controls.
+        Signed in as <strong>{session.user.email}</strong>. Your business details help match your
+        identity documents during verification.
       </p>
 
       {businessQuery.isError && (
@@ -118,23 +156,46 @@ export default function OnboardingPage() {
             : "Your business details could not be saved."}
         </div>
       )}
-      {logoutError && <div className="auth-notice auth-notice-error" role="alert">{logoutError}</div>}
+      {logoutError && (
+        <div className="auth-notice auth-notice-error" role="alert">
+          {logoutError}
+        </div>
+      )}
 
       {savedBusiness ? (
-        <div className="auth-notice auth-notice-success" role="status">
-          <strong>Details saved — {savedBusiness.kybStatus.replaceAll("_", " ").toLowerCase()}</strong>
-          <p>{savedBusiness.legalName}{savedBusiness.country ? ` · ${savedBusiness.country}` : ""}</p>
-          <p>Your business remains inactive until verification is approved.</p>
+        <div className="mt-5 space-y-4">
+          <div className="auth-notice auth-notice-success" role="status">
+            <div className="flex items-start gap-2">
+              <CheckCircle2 size={16} className="mt-0.5 shrink-0" />
+              <div>
+                <strong>
+                  {savedBusiness.legalName}
+                  {savedBusiness.country ? ` · ${savedBusiness.country}` : ""}
+                </strong>
+                <p className="mt-1 capitalize">
+                  Status: {savedBusiness.kybStatus.replaceAll("_", " ").toLowerCase()}
+                </p>
+              </div>
+            </div>
+          </div>
+          <p className="text-xs leading-relaxed text-slate-600 dark:text-slate-400">
+            Next, complete live ID document capture and selfie verification. Your account remains
+            limited until compliance review approves your submission.
+          </p>
+          <Link to="/identity" className="auth-button auth-button-link">
+            Continue to live verification <ArrowRight size={16} />
+          </Link>
         </div>
       ) : (
         <form onSubmit={handleSubmit} noValidate className="mt-5">
           <div className="auth-field">
-            <label htmlFor="onboarding-legal-name">Legal business name</label>
+            <label htmlFor="onboarding-legal-name">Legal business or account name</label>
             <input
               id="onboarding-legal-name"
               required
               maxLength={200}
               autoComplete="organization"
+              placeholder="e.g. Meridian Global Ltd"
               value={form.legalName}
               onChange={(event) => setForm({ ...form, legalName: event.target.value })}
             />
@@ -144,27 +205,29 @@ export default function OnboardingPage() {
             <input
               id="onboarding-trading-name"
               maxLength={200}
+              placeholder="Brand name shown to customers"
               value={form.tradingName}
               onChange={(event) => setForm({ ...form, tradingName: event.target.value })}
             />
           </div>
-          <div className="auth-field">
-            <label htmlFor="onboarding-country">Country (2-letter code)</label>
-            <input
+          <div className="auth-field has-icon">
+            <label htmlFor="onboarding-country">Operating country</label>
+            <Globe className="auth-field-icon" aria-hidden="true" />
+            <select
               id="onboarding-country"
               required
-              minLength={2}
-              maxLength={2}
-              autoComplete="country"
-              placeholder="e.g. GH, NG, US, GB"
               value={form.country}
-              onChange={(event) =>
-                setForm({ ...form, country: event.target.value.toUpperCase() })
-              }
-            />
+              onChange={(event) => setForm({ ...form, country: event.target.value })}
+            >
+              {SUPPORTED_COUNTRIES.map((c) => (
+                <option key={c.code} value={c.code}>
+                  {c.name} ({c.code})
+                </option>
+              ))}
+            </select>
           </div>
           <div className="auth-field">
-            <label htmlFor="onboarding-business-type">Business type</label>
+            <label htmlFor="onboarding-business-type">Account / business type</label>
             <select
               id="onboarding-business-type"
               required
@@ -176,10 +239,10 @@ export default function OnboardingPage() {
                 })
               }
             >
-              <option value="">Select your business type</option>
+              <option value="">Select your account type</option>
               <option value="registered_company">Registered company</option>
               <option value="sole_proprietor">Sole proprietor</option>
-              <option value="freelancer">Freelancer</option>
+              <option value="freelancer">Freelancer / remote earner</option>
               <option value="partnership">Partnership</option>
               <option value="other">Other</option>
             </select>
@@ -189,6 +252,7 @@ export default function OnboardingPage() {
             <input
               id="onboarding-industry"
               maxLength={100}
+              placeholder="e.g. Software, E-commerce, Consulting"
               value={form.industry}
               onChange={(event) => setForm({ ...form, industry: event.target.value })}
             />
@@ -204,7 +268,16 @@ export default function OnboardingPage() {
               businessQuery.isError
             }
           >
-            {submitMutation.isPending ? "Saving…" : "Save business details"}
+            {submitMutation.isPending ? (
+              <>
+                <span className="auth-spinner" aria-hidden="true" />
+                Saving…
+              </>
+            ) : (
+              <>
+                Save &amp; continue to KYC <ArrowRight size={16} />
+              </>
+            )}
           </button>
         </form>
       )}

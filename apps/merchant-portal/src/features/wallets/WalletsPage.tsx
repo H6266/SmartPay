@@ -215,10 +215,16 @@ export default function WalletsPage() {
               Recharge
             </Link>
             <Link
-              to="/wallets/transfers"
+              to="/international"
               className="inline-flex h-8 items-center gap-1.5 rounded-[5px] border border-slate-200 bg-white px-3 text-[12px] font-semibold text-[#0B1220] transition hover:border-slate-300 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
             >
               <ArrowLeftRight size={14} />
+              Convert FX
+            </Link>
+            <Link
+              to="/wallets/transfers"
+              className="inline-flex h-8 items-center gap-1.5 rounded-[5px] border border-slate-200 bg-white px-3 text-[12px] font-semibold text-[#0B1220] transition hover:border-slate-300 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+            >
               Transfer Hub
             </Link>
             {canWrite && (
@@ -460,6 +466,22 @@ export default function WalletsPage() {
                 >
                   Recharge
                 </Link>
+                {w.ownerType === "merchant" && (
+                  <Link
+                    to={`/international?tab=fx&from=${encodeURIComponent(w.currency)}`}
+                    className="rounded-[4px] border border-slate-200 px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+                  >
+                    Swap
+                  </Link>
+                )}
+                {w.ownerType === "merchant" && (w.currency === "USD" || w.currency === "GBP" || w.currency === "EUR") && (
+                  <Link
+                    to="/global-accounts"
+                    className="rounded-[4px] border border-slate-200 px-2.5 py-1 text-[11px] font-medium text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                  >
+                    Account details
+                  </Link>
+                )}
                 {canHold && (
                   <button
                     type="button"

@@ -29,6 +29,8 @@ const RULE_TYPES: Array<{ id: FraudRuleType; label: string; hint: string }> = [
   { id: "velocity_1h_count", label: "1-hour velocity > N", hint: "Count, e.g. 5" },
   { id: "recent_failures_gt", label: "30m failures >= N", hint: "Count, e.g. 3" },
   { id: "daily_volume_gt", label: "24h currency volume > N", hint: "Minor units, e.g. 1000000" },
+  { id: "daily_customer_volume_gt", label: "Customer 24h volume > N", hint: "Minor units per email, e.g. 500000" },
+  { id: "new_email_high_amount", label: "First-time email amount > N", hint: "Minor units, e.g. 100000" },
   { id: "country_blocked", label: "Blocked countries", hint: "Comma-separated ISO codes, e.g. XX,YY" },
   { id: "email_blocked", label: "Blocked email substring", hint: "Domain or email, e.g. @fraud.invalid" },
   { id: "rail_risk", label: "High-risk rails", hint: "Comma-separated rails, e.g. card,ussd" },
